@@ -20,15 +20,44 @@ class DailyInfrastructureTests(unittest.TestCase):
   candidate=make_template(current,'auth')
   self.assertEqual(candidate['Resources']['Function'],current['Resources']['Function'])
   rules=candidate['Resources']['DataBucket']['Properties']['LifecycleConfiguration']['Rules']
-  by_prefix={r['Prefix']:r for r in rules}
-  for prefix in ('data/','collector/checkpoint.tar.gz','collector/imports/'):
-   self.assertEqual(by_prefix[prefix]['NoncurrentVersionExpiration']['NoncurrentDays'],7)
-  for prefix in ('collector/chips/','collector/refresh-state.json','collector/refresh-status.json','collector/dispatcher-state.json','collector/actions-state.json'):
-   nve=by_prefix[prefix]['NoncurrentVersionExpiration']
+  by_id={r['Id']:r for r in rules}
+  for rule_id,prefix in (
+   ('stock-data-old-versions-seven-days','data/'),
+   ('stock-backup-old-versions-seven-days','collector/checkpoint.tar.gz'),
+   ('stock-imports-seven-days','collector/imports/'),
+  ):
+   self.assertEqual(by_id[rule_id]['Prefix'],prefix)
+   self.assertEqual(by_id[rule_id]['NoncurrentVersionExpiration']['NoncurrentDays'],7)
+  for rule_id,prefix in (
+   ('stock-chips-old-versions-one-day','collector/chips/'),
+   ('stock-refresh-state-old-versions-one-day','collector/refresh-state.json'),
+   ('stock-refresh-status-old-versions-one-day','collector/refresh-status.json'),
+   ('stock-dispatcher-state-old-versions-one-day','collector/dispatcher-state.json'),
+   ('stock-actions-state-old-versions-one-day','collector/actions-state.json'),
+  ):
+   self.assertEqual(by_id[rule_id]['Prefix'],prefix)
+   nve=by_id[rule_id]['NoncurrentVersionExpiration']
    self.assertEqual(nve['NoncurrentDays'],1)
    self.assertEqual(nve['NewerNoncurrentVersions'],3)
-  self.assertEqual(by_prefix['collector/chips/concentration-two-v1/']['ExpirationInDays'],14)
-  self.assertTrue(by_prefix['']['ExpiredObjectDeleteMarker'])
+  self.assertEqual(by_id['stock-chips-concentration-checkpoints-fourteen-days']['ExpirationInDays'],14)
+  self.assertTrue(by_id['stock-expired-delete-markers-cleanup']['ExpiredObjectDeleteMarker'])
   expiring={r['Prefix'] for r in rules if 'ExpirationInDays' in r}
   self.assertEqual(expiring,{'collector/imports/','collector/chips/concentration-two-v1/'})
+ def test_versioned_bucket_bounds_noncurrent_versions_for_any_future_prefix(self):
+  template=json.loads((ROOT/'deploy/auth/template.json').read_text())
+  bucket=template['Resources']['DataBucket']['Properties']
+  self.assertEqual(bucket['VersioningConfiguration']['Status'],'Enabled')
+  enabled=[r for r in bucket['LifecycleConfiguration']['Rules'] if r.get('Status')=='Enabled']
+  catchall=[
+   r for r in enabled
+   if r.get('Prefix')=='' and 'NoncurrentVersionExpiration' in r and 'ExpirationInDays' not in r
+  ]
+  self.assertEqual(len(catchall),1)
+  nve=catchall[0]['NoncurrentVersionExpiration']
+  self.assertLessEqual(nve['NoncurrentDays'],7)
+  self.assertGreaterEqual(nve.get('NewerNoncurrentVersions',0),1)
+  for future_key in ('collector/future-strategy/state.json','collector/new-cache.json','analytics/daily.json'):
+   matching=[r for r in enabled if future_key.startswith(r.get('Prefix',''))]
+   self.assertTrue(any('NoncurrentVersionExpiration' in r for r in matching),future_key)
+   self.assertFalse(any('ExpirationInDays' in r for r in matching),future_key)
 if __name__=='__main__':unittest.main()

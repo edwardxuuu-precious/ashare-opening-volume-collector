@@ -52,6 +52,8 @@ resources = {
             {'Id': 'stock-chips-concentration-checkpoints-fourteen-days', 'Status': 'Enabled',
              'Prefix': 'collector/chips/concentration-two-v1/',
              'ExpirationInDays': 14, 'NoncurrentVersionExpiration': {'NoncurrentDays': 1}},
+            {'Id': 'stock-default-old-versions-seven-days', 'Status': 'Enabled', 'Prefix': '',
+             'NoncurrentVersionExpiration': {'NoncurrentDays': 7, 'NewerNoncurrentVersions': 5}},
             {'Id': 'stock-expired-delete-markers-cleanup', 'Status': 'Enabled', 'Prefix': '',
              'ExpiredObjectDeleteMarker': True,
              'AbortIncompleteMultipartUpload': {'DaysAfterInitiation': 1}},
