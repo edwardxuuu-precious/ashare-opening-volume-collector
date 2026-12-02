@@ -171,6 +171,15 @@
               }
             },
             {
+              "Id": "stock-default-old-versions-seven-days",
+              "Status": "Enabled",
+              "Prefix": "",
+              "NoncurrentVersionExpiration": {
+                "NoncurrentDays": 7,
+                "NewerNoncurrentVersions": 5
+              }
+            },
+            {
               "Id": "stock-expired-delete-markers-cleanup",
               "Status": "Enabled",
               "Prefix": "",
