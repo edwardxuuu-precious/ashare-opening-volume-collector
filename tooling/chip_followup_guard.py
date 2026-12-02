@@ -376,7 +376,7 @@ def run_automatic_guard(fetch, slot, target=None, *, clock=lambda: datetime.now(
         raise ValueError('FUTURE_PUBLICATION')
     if active_lease(lease, now):
         return {**gate, 'action': 'SKIP', 'reason': 'CHIP_WRITER_ACTIVE', 'should_run': 'false', 'max_minutes': '0'}
-    if (published == gate['as_of'] and adopted(manifest) and manifest.get('operational_complete') is True
+    if (published == gate['as_of'] and adopted(manifest)
         and model_missing_count(manifest) == 0
         and manifest.get('execution_identity') == implementation_identity()):
         return {**gate, 'action': 'SKIP', 'reason': 'AUTOMATIC_TARGET_ALREADY_COMPLETE',
