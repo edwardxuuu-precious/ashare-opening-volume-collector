@@ -20,8 +20,15 @@ class DailyInfrastructureTests(unittest.TestCase):
   candidate=make_template(current,'auth')
   self.assertEqual(candidate['Resources']['Function'],current['Resources']['Function'])
   rules=candidate['Resources']['DataBucket']['Properties']['LifecycleConfiguration']['Rules']
-  for r in rules:
-   self.assertEqual(r['NoncurrentVersionExpiration']['NoncurrentDays'],7)
-   if r['Prefix']!='collector/imports/':self.assertNotIn('ExpirationInDays',r)
-  self.assertEqual({r['Prefix'] for r in rules},{'data/','collector/checkpoint.tar.gz','collector/imports/'})
+  by_prefix={r['Prefix']:r for r in rules}
+  for prefix in ('data/','collector/checkpoint.tar.gz','collector/imports/'):
+   self.assertEqual(by_prefix[prefix]['NoncurrentVersionExpiration']['NoncurrentDays'],7)
+  for prefix in ('collector/chips/','collector/refresh-state.json','collector/refresh-status.json','collector/dispatcher-state.json','collector/actions-state.json'):
+   nve=by_prefix[prefix]['NoncurrentVersionExpiration']
+   self.assertEqual(nve['NoncurrentDays'],1)
+   self.assertEqual(nve['NewerNoncurrentVersions'],3)
+  self.assertEqual(by_prefix['collector/chips/concentration-two-v1/']['ExpirationInDays'],14)
+  self.assertTrue(by_prefix['']['ExpiredObjectDeleteMarker'])
+  expiring={r['Prefix'] for r in rules if 'ExpirationInDays' in r}
+  self.assertEqual(expiring,{'collector/imports/','collector/chips/concentration-two-v1/'})
 if __name__=='__main__':unittest.main()
