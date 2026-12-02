@@ -218,9 +218,9 @@ def run(store, *, dataset=None, max_minutes=20, workers=2, publish=False, out=No
             frame, raw, binding, previous, parent, index, chain = stock
             key = f'{prefix}/stocks/{binding["security_id"]}/{index:04d}.json'
             while clock() < deadline - RPC_DRAIN_SECONDS:
-                saved = store.get(key)
+                saved = None
                 read_key, expected = key, fingerprint
-                if saved is None and legacy:
+                if legacy:
                     read_key = f'{legacy["prefix"]}/stocks/{binding["security_id"]}/{index:04d}.json'
                     saved = store.get(read_key)
                     expected = legacy['input_fingerprint']
@@ -247,7 +247,6 @@ def run(store, *, dataset=None, max_minutes=20, workers=2, publish=False, out=No
                 raise BudgetExpired('TWO_WRITE_DRAIN_RESERVED')
             saved = {'schema': SEGMENT_SCHEMA, 'input_fingerprint': fingerprint,
                      'binding': binding, 'index': index, 'parent_sha256': parent, 'state': state}
-            store.create(key, saved)
             chain.append({'key': key, 'sha256': digest(saved), 'node': saved})
             if state['complete']:
                 completed(stock, state)
