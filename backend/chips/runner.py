@@ -413,7 +413,13 @@ def frame(stock,raw,receipt,days,pools,dataset,actual_limits=None,model_state=No
     result['reasons']+=row['reasons']
     return row,result
 
-def _calculate(store,source,stock,ctx):
+TRANSPORT_ERRORS=('BaoStockTransportError','RemoteDisconnected','URLError','TimeoutError',
+    'ConnectionError','ConnectionResetError','ConnectionAbortedError','ReadTimeout','HTTPError')
+CHECKPOINT_STOCK_INTERVAL=500
+CHECKPOINT_SECONDS=300
+LEASE_RENEW_SECONDS=45
+
+def _calculate(store,source,stock,ctx,*,defer_missing=False):
     slot,dataset,days,as_of=ctx['slot'],ctx['dataset'],ctx['days'],ctx['as_of']
     state=ctx
     references=state.get('historical_references',{}).get(stock['code'])
@@ -642,6 +648,7 @@ def _calculate(store,source,stock,ctx):
                     execution_identity=ctx.get('execution_identity'),screening_row=row,listing_context=listing_context(stock))
                 publish(previous)
                 return row
+    transient=False
     try:
         cache_key=f'collector/chips/model/{stock["code"]}.json'
         cache,cache_etag=store.get(cache_key)
@@ -796,6 +803,7 @@ def _calculate(store,source,stock,ctx):
     except _ArchiveConflict:
         raise
     except Exception as e:
+        transient=type(e).__name__ in TRANSPORT_ERRORS
         row={'security_id':stock['code'],'name':stock['name'],'market':board(stock['code'])[0],
             'close_cny':None,'prefilter_status':'UNKNOWN','recent_limit_up_dates':[],
             'chip_status':'MISSING','peak_prices_cny':[],'previous_peak_prices_cny':[],'original_peak_changes':[],
@@ -821,6 +829,8 @@ def _calculate(store,source,stock,ctx):
         if getattr(e,'chip_source_errors',None):value['source_errors']=e.chip_source_errors
     value['execution_identity']=ctx.get('execution_identity')
     value['screening_row']=row
+    if defer_missing and row.get('chip_status')=='MISSING' and transient:
+        return row
     publish(value)
     return row
 
@@ -831,8 +841,8 @@ def _initialize_worker(bucket,region,ctx):
     import atexit
     source=Source();_WORKER=(Storage(bucket,region),source,ctx);atexit.register(source.close)
 
-def _worker_stock(stock):
-    return _calculate(_WORKER[0],_WORKER[1],stock,_WORKER[2])
+def _worker_stock(stock,defer_missing=False):
+    return _calculate(_WORKER[0],_WORKER[1],stock,_WORKER[2],defer_missing=defer_missing)
 
 def target_day(explicit=None):
     cn=datetime.now(timezone(timedelta(hours=8)))
@@ -958,13 +968,16 @@ def run(store,*,as_of,max_minutes=285,workers=4):
             lease_now,_=store.get('collector/chips/lease.json')
             if not lease_now or lease_now['owner']!=owner or lease_now['expires']<=time.time():
                 raise RuntimeError('CHIP_WRITER_LEASE_LOST')
-        saved_count=-1
-        def checkpoint():
-            nonlocal state_etag,lease_etag,lease_expires,saved_count
+        saved_count=len(done)
+        def renew_lease():
+            nonlocal lease_etag,lease_expires
             assert_owned()
             lease_expires=time.time()+600
             lease_etag=store.put('collector/chips/lease.json',{'owner':owner,'expires':lease_expires},match=lease_etag)
-            if saved_count!=len(done):
+        def checkpoint(force_state=False):
+            nonlocal state_etag,saved_count
+            renew_lease()
+            if force_state or saved_count!=len(done):
                 state_etag=store.put('collector/chips/state.json',state,match=state_etag,compressed=True)
                 saved_count=len(done)
         def save_status(status):
@@ -981,6 +994,7 @@ def run(store,*,as_of,max_minutes=285,workers=4):
         for stock in state['stocks']:
             if stock['code'] not in done:groups[board(stock['code'])[0]].append(stock)
         pending=[s for group in zip_longest(*groups.values()) for s in group if s is not None]
+        stock_by_code={s['code']:s for s in state['stocks']}
         # Submit only a bounded window so expiry cannot leave thousands of queued reads.
         ctx={'slot':slot,'dataset':dataset,'days':days,'as_of':as_of,'owner':owner,
              'pools':state['pools'],'actual_limits':state.get('actual_limits',{}),'historical_references':state.get('historical_references',{}),
@@ -990,40 +1004,57 @@ def run(store,*,as_of,max_minutes=285,workers=4):
         cloud=isinstance(store,Storage)
         executor=concurrent.futures.ProcessPoolExecutor(max_workers=workers,initializer=_initialize_worker,initargs=(store.bucket,store.region,ctx)) if cloud else concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         with executor as pool:
-            active={};iterator=iter(pending);recent_source_failures=[]
-            def fill():
-                while len(active)<workers and time.monotonic()<deadline-90:
-                    try: stock=next(iterator)
-                    except StopIteration: break
-                    # Same-session repair mostly copies authenticated READY
-                    # frames. Retain each worker's source rate limit, without
-                    # sleeping for every private cached stock in the parent.
-                    # Dated final quotes can extend authenticated prior-session
-                    # raw prefixes without another public history request. Each
-                    # worker still rate-limits any exceptional source fallback.
-                    if cloud and not ctx.get('previous_slot') and not ctx['actual_limits'].get(as_of,{}).get(stock['code'],{}).get('daily_line'):time.sleep(.8)
-                    future=pool.submit(_worker_stock,stock) if cloud else pool.submit(_calculate,store,source,stock,ctx)
-                    active[future]=stock['code']
-            fill();saved_at=time.monotonic()
-            while active:
-                finished,_=concurrent.futures.wait(active,timeout=30,return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in finished:
-                    code=active.pop(future);done[code]=future.result()
-                    transport_types=('BaoStockTransportError','RemoteDisconnected','URLError','TimeoutError',
-                        'ConnectionError','ConnectionResetError','ConnectionAbortedError','ReadTimeout')
-                    recent_source_failures.append((done[code]['market'],done[code]['chip_status']=='MISSING' and
-                        any(x=='SOURCE_OR_MODEL_ERROR:'+kind for x in done[code]['reasons'] for kind in transport_types)))
-                    recent_source_failures=recent_source_failures[-20:]
-                if (finished and len(done)%20<workers) or time.monotonic()-saved_at>45:
-                    checkpoint()
-                    save_status('RUNNING');saved_at=time.monotonic()
-                    print(json.dumps({'outcome':'PROGRESS','as_of':as_of,'scanned':len(done),'total':len(state['stocks'])}),flush=True)
-                if (len(recent_source_failures)==20 and all(failed for _,failed in recent_source_failures)
-                    and len({market for market,_ in recent_source_failures})>=2):
-                    state['retry_failed']=True;saved_count=-1
-                    checkpoint();save_status('SOURCE_UNAVAILABLE')
-                    raise RuntimeError('SOURCE_UNAVAILABLE_STOPPED_AFTER_BOUNDED_PROBE')
+            lease_at=state_at=time.monotonic()
+            def process_batch(batch,*,defer_missing):
+                nonlocal lease_at,state_at
+                active={};iterator=iter(batch);recent_source_failures=[];deferred=[]
+                def fill():
+                    while len(active)<workers and time.monotonic()<deadline-90:
+                        try: stock=next(iterator)
+                        except StopIteration: break
+                        # Same-session repair mostly copies authenticated READY
+                        # frames. Retain each worker's source rate limit, without
+                        # sleeping for every private cached stock in the parent.
+                        # Dated final quotes can extend authenticated prior-session
+                        # raw prefixes without another public history request. Each
+                        # worker still rate-limits any exceptional source fallback.
+                        if cloud and not ctx.get('previous_slot') and not ctx['actual_limits'].get(as_of,{}).get(stock['code'],{}).get('daily_line'):time.sleep(.8)
+                        future=pool.submit(_worker_stock,stock,defer_missing) if cloud else pool.submit(_calculate,store,source,stock,ctx,defer_missing=defer_missing)
+                        active[future]=stock['code']
                 fill()
+                while active:
+                    finished,_=concurrent.futures.wait(active,timeout=30,return_when=concurrent.futures.FIRST_COMPLETED)
+                    for future in finished:
+                        code=active.pop(future);row=future.result()
+                        transport_failed=(row['chip_status']=='MISSING' and
+                            any(x=='SOURCE_OR_MODEL_ERROR:'+kind for x in row['reasons'] for kind in TRANSPORT_ERRORS))
+                        if defer_missing and transport_failed:
+                            deferred.append(stock_by_code[code])
+                        else:
+                            done[code]=row
+                        recent_source_failures.append((row['market'],transport_failed))
+                        recent_source_failures=recent_source_failures[-20:]
+                    now_mono=time.monotonic()
+                    if (len(done)-saved_count>=CHECKPOINT_STOCK_INTERVAL
+                        or (len(done)>saved_count and now_mono-state_at>=CHECKPOINT_SECONDS)):
+                        checkpoint()
+                        save_status('RUNNING');lease_at=state_at=now_mono
+                        print(json.dumps({'outcome':'PROGRESS','as_of':as_of,'scanned':len(done),'total':len(state['stocks'])}),flush=True)
+                    elif now_mono-lease_at>LEASE_RENEW_SECONDS:
+                        renew_lease();lease_at=now_mono
+                    if (len(recent_source_failures)==20 and all(failed for _,failed in recent_source_failures)
+                        and len({market for market,_ in recent_source_failures})>=2):
+                        state['retry_failed']=True
+                        checkpoint(force_state=True);save_status('SOURCE_UNAVAILABLE')
+                        raise RuntimeError('SOURCE_UNAVAILABLE_STOPPED_AFTER_BOUNDED_PROBE')
+                    fill()
+                return deferred
+            deferred=process_batch(pending,defer_missing=True)
+            for attempt in range(2):
+                if not deferred or time.monotonic()>=deadline-90:
+                    break
+                allow_defer=(attempt==0 and len(deferred)<=200 and time.monotonic()<deadline-180)
+                deferred=process_batch(deferred,defer_missing=allow_defer)
         checkpoint()
         if len(done)!=len(state['stocks']):
             save_status('PAUSED_BUDGET');return {'outcome':'CHECKPOINT_SAVED','as_of':as_of,'scanned':len(done),'total':len(state['stocks'])}
@@ -1093,13 +1124,5 @@ def main():
     remaining=int((a.max_minutes*60-(time.monotonic()-started))/60)
     if value.get('outcome')=='COMMITTED' and value['as_of']<target and remaining>=3:
         value=run(store,as_of=target,max_minutes=remaining)
-    # Repair transient gaps in the same bounded invocation as time permits.
-    # Never loop indefinitely over permanent missing securities or unknown rules.
-    for _ in range(2):
-        remaining=int((a.max_minutes*60-(time.monotonic()-started))/60)
-        if value.get('outcome')!='COMMITTED' or value['model_ready']>=value['total'] or remaining<3:break
-        before=value['model_ready']
-        value=run(store,as_of=value['as_of'],max_minutes=remaining)
-        if value.get('outcome')!='COMMITTED' or value['model_ready']<=before:break
     print(json.dumps(value,ensure_ascii=False),flush=True)
 if __name__=='__main__': main()

@@ -150,6 +150,11 @@ class AutomaticSlots(unittest.TestCase):
         fetch,_=self.inputs(clock,m=m,status={'invalid':'ignored'})
         self.assertEqual(g.run_automatic_guard(fetch,'evening',DAY,clock=clock,claim=forbidden)['reason'],
             'AUTOMATIC_TARGET_ALREADY_COMPLETE')
+        # Zero missing models with non-operational UNKNOWNs must not re-run full scans on evening/overnight slots.
+        m['operational_complete']=False
+        fetch,_=self.inputs(clock,m=m,status={'invalid':'ignored'})
+        self.assertEqual(g.run_automatic_guard(fetch,'evening',DAY,clock=clock,claim=forbidden)['reason'],
+            'AUTOMATIC_TARGET_ALREADY_COMPLETE')
         # Source changes must re-evaluate the old decision under a new slot.
         m['execution_identity']={}
         fetch,_=self.inputs(clock,m=m)

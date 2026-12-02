@@ -36,17 +36,21 @@ class TwoGroups(unittest.TestCase):
             self.assertEqual(state['row']['groups'], {'20': 'FAIL', 'LONG': 'FAIL'})
 
     def test_checkpoint_resume_parent_tamper_and_uncertain_final_read_first(self):
-        store = Store(1); now = [0]; create = store.create
+        store = Store(2); now = [0]; create = store.create
         def expire(key, value):
             create(key, value)
-            if '/stocks/' in key: now[0] = 1200
+            if '/completed/' in key: now[0] = 1200
         store.create = expire
-        self.assertEqual(self.run_local(store, clock=lambda: now[0])['outcome'], 'CHECKPOINT_SAVED')
-        key = next(k for k in store.objects if '/stocks/' in k)
-        self.assertEqual(len(store.objects[key]['state']['values']), 8)
+        with patch.object(runner, 'CHUNK_SIZE', 1):
+            self.assertEqual(self.run_local(store, clock=lambda: now[0])['outcome'], 'CHECKPOINT_SAVED')
+        self.assertFalse(any('/stocks/' in k for k in store.objects))
+        self.assertFalse(any('/stocks/' in k for k in store.reads))
+        key = next(k for k in store.objects if '/completed/' in k)
+        self.assertEqual(len(store.objects[key]['records'][0]['chain'][0]['node']['state']['values']), 8)
         store.create = create
-        saved = deepcopy(store.objects[key]); store.objects[key]['parent_sha256'] = 'bad'
-        with self.assertRaisesRegex(ValueError, 'BINDING_CONFLICT'): self.run_local(store)
+        saved = deepcopy(store.objects[key]); store.objects[key]['records'][0]['chain'][0]['node']['parent_sha256'] = 'bad'
+        with patch.object(runner, 'CHUNK_SIZE', 1), self.assertRaisesRegex(ValueError, 'CONFLICT'):
+            self.run_local(store)
         store.objects[key] = saved
         final_writes = []
         def uncertain(key, value):
@@ -54,8 +58,9 @@ class TwoGroups(unittest.TestCase):
             if key.endswith('/concentration-two-v1.json'):
                 final_writes.append(key); raise TimeoutError('lost acknowledgment')
         store.create = uncertain
-        with self.assertRaises(runner.PublicationUncertain): self.run_local(store, publish=True)
-        with patch.object(engine.EndpointSource, 'point', side_effect=AssertionError('no replay')):
+        with patch.object(runner, 'CHUNK_SIZE', 1), self.assertRaises(runner.PublicationUncertain):
+            self.run_local(store, publish=True)
+        with patch.object(runner, 'CHUNK_SIZE', 1), patch.object(engine.EndpointSource, 'point', side_effect=AssertionError('no replay')):
             result = runner.run(store, workers=1, publish=True)
         self.assertEqual(result['outcome'], 'ALREADY_PRESENT')
         self.assertEqual(len(final_writes), 1)
@@ -86,19 +91,26 @@ class TwoGroups(unittest.TestCase):
             self.assertEqual(runner.run(store, workers=1, progress=lambda _: None)['outcome'], 'DRAFT_COMPLETE')
         for key in list(store.objects):
             if '/completed/' in key:
-                del store.objects[key]
+                chunk = store.objects.pop(key)
+                for record in chunk['records']:
+                    for entry in record['chain']:
+                        store.objects[entry['key']] = entry['node']
         return store
 
     def test_slow_recovery_seals_progress_and_eventually_publishes_without_recomputation(self):
-        store = self.seed_segments(); read = store.get; now = [0]
-        def slow(key):
-            if '/stocks/' in key:
-                now[0] += 6
-            return read(key)
-        store.get = slow
+        store = Store(3); create = store.create; now = [0]; computed = []
+        axis = engine.supported_sessions(store.objects[runner.MANIFEST]['as_of'])
+        def slow(key, value):
+            create(key, value)
+            if '/completed/' in key:
+                now[0] += 35
+        store.create = slow
+        def track_point(day):
+            computed.append(day)
+            return (21.0 if day == axis[-1] else 20.0, None)
         results = []
         with patch.object(runner, 'CHUNK_SIZE', 1), \
-                patch.object(engine.EndpointSource, 'point', side_effect=AssertionError('Completed points must not be recomputed')):
+                patch.object(engine.EndpointSource, 'point', side_effect=track_point):
             for _ in range(4):
                 now[0] = 0
                 result = runner.run(store, workers=1, max_minutes=1, clock=lambda: now[0], publish=True, progress=lambda _: None)
@@ -108,6 +120,9 @@ class TwoGroups(unittest.TestCase):
         self.assertEqual([result['sealed_processed'] for result in results], [1, 2, 3])
         self.assertEqual(results[-1]['outcome'], 'COMMITTED')
         self.assertEqual(results[-1]['processed'], 3)
+        self.assertFalse(any('/stocks/' in k for k in store.objects))
+        # Each of the 3 stocks is computed exactly once across all 3 runs (no sealed-chunk recomputation).
+        self.assertEqual(len(computed), 3 * 21)
 
     def test_sealed_chunks_restore_without_rereading_sources_or_segment_objects(self):
         store = Store(2); self.run_local(store)

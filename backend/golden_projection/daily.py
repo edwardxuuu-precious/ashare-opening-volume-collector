@@ -34,7 +34,8 @@ def local_day(moment):
 def next_effective_session(as_of, recorded_at):
     recorded_day = local_day(recorded_at)
     after = max(as_of, recorded_day)
-    until = (datetime.fromisoformat(after) + timedelta(days=35)).date().isoformat()
+    year_end = f'{after[:4]}-12-31'
+    until = min((datetime.fromisoformat(after) + timedelta(days=35)).date().isoformat(), year_end)
     candidates = [day for day in sessions(after, until) if day > after]
     if not candidates:
         raise ValueError('NEXT_OFFICIAL_SESSION_UNKNOWN')

@@ -13,8 +13,8 @@ from backend.chips import concentration_two_runner as runner
 
 
 class PublicationStore(Store):
-    def __init__(self, dataset=DATASET, generated='2026-10-30T10:00:00Z'):
-        super().__init__(1)
+    def __init__(self, dataset=DATASET, generated='2026-10-30T10:00:00Z', total=1):
+        super().__init__(total)
         self.objects = {key.replace(DATASET, dataset): value for key, value in self.objects.items()}
         for value in self.objects.values():
             if isinstance(value, dict) and 'dataset_id' in value:
@@ -177,15 +177,16 @@ class CompletePublication(unittest.TestCase):
             result = publication.run_and_publish(store, workers=1, publish=False, progress=lambda _: None)
         self.assertEqual(result['outcome'], 'DRAFT_COMPLETE')
         self.assertNotIn(publication.PUBLICATION, store.objects)
+        store = PublicationStore(total=2)
         now = [0]
         create = store.create
         def expire(key, value):
             create(key, value)
-            now[0] = 1200
-        store = PublicationStore()
-        create = store.create
+            if '/completed/' in key:
+                now[0] = 1200
         store.create = expire
-        with patch.object(engine.EndpointSource, 'point', return_value=(20.0, None)):
+        with patch.object(runner, 'CHUNK_SIZE', 1), \
+                patch.object(engine.EndpointSource, 'point', return_value=(20.0, None)):
             result = publication.run_and_publish(store, workers=1, publish=True, clock=lambda: now[0], progress=lambda _: None)
         self.assertEqual(result['outcome'], 'CHECKPOINT_SAVED')
         self.assertNotIn(publication.PUBLICATION, store.objects)
