@@ -10,6 +10,7 @@ sub = lambda text: {'Fn::Sub': text}
 resources = {
     'UserPool': {'Type': 'AWS::Cognito::UserPool', 'DeletionPolicy': 'Retain', 'Properties': {
         'UserPoolName': 'stock-iteready-users',
+        'DeletionProtection': 'ACTIVE',
         'AdminCreateUserConfig': {'AllowAdminCreateUserOnly': True},
         'UsernameConfiguration': {'CaseSensitive': False},
         'AccountRecoverySetting': {'RecoveryMechanisms': [{'Name': 'admin_only', 'Priority': 1}]},
