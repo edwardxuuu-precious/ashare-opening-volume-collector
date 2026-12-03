@@ -84,7 +84,7 @@ resources = {
         'LogGroupName': '/aws/lambda/stock-auth-api', 'RetentionInDays': 14}},
     'Function': {'Type': 'AWS::Lambda::Function', 'DependsOn': 'Logs', 'Properties': {
         'FunctionName': 'stock-auth-api', 'Runtime': 'python3.12', 'Handler': 'index.handler',
-        'Role': get('Role', 'Arn'), 'Timeout': 15, 'MemorySize': 512,
+        'Role': get('Role', 'Arn'), 'Timeout': 15, 'MemorySize': 1536,
         'Environment': {'Variables': {'USER_POOL_ID': ref('UserPool'),
             'USER_POOL_CLIENT_ID': ref('UserClient'), 'DATA_BUCKET': ref('DataBucket'),
             'ALLOWED_ORIGIN': 'https://stock.iteready.com'}},

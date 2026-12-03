@@ -503,6 +503,32 @@ class AuthTests(unittest.TestCase):
         self.assertEqual([value['Resource'] for value in permissions if value['Action'] == ['s3:PutObject']],
                          [{'Fn::Sub': '${DataBucket.Arn}/data/golden-workbench/annotations/*.json'}])
 
+    def test_large_pre_gzipped_s3_payload_passes_through_without_recompression(self):
+        import io
+        from unittest.mock import patch
+        payload = {'rows': [{'id': f'{i:06d}', 'v': f'{i*7919 % 999983}-{i*104729 % 999979}'} for i in range(4500)]}
+        gz_bytes = gzip.compress(json.dumps(payload, ensure_ascii=False).encode('utf-8'), mtime=0)
+        self.assertGreaterEqual(len(gz_bytes), self.auth.GZIP_PASSTHROUGH_MIN_BYTES)
+        self.auth.cognito.get_user.return_value = {'Username': 'edward'}
+        self.auth.s3.get_object.return_value = {'Body': io.BytesIO(gz_bytes)}
+        event = self.event('/data/chips/daily/0123456789abcdef/screening.json', token=self.token())
+        event['headers']['accept-encoding'] = 'gzip, br'
+        with patch.object(self.auth.gzip, 'decompress', side_effect=AssertionError('should passthrough')), \
+                patch.object(self.auth.gzip, 'compress', side_effect=AssertionError('should passthrough')):
+            result = self.auth.handler(event, None)
+        self.assertEqual(result['statusCode'], 200)
+        self.assertTrue(result['isBase64Encoded'])
+        self.assertEqual(result['headers']['content-encoding'], 'gzip')
+        self.assertEqual(result['headers']['cache-control'], 'no-store, private')
+        self.assertEqual(base64.b64decode(result['body']), gz_bytes)
+        self.auth.s3.get_object.return_value = {'Body': io.BytesIO(gz_bytes)}
+        plain_event = self.event('/data/chips/daily/0123456789abcdef/screening.json', token=self.token())
+        plain_event['headers']['accept-encoding'] = 'identity'
+        plain = self.auth.handler(plain_event, None)
+        self.assertEqual(plain['statusCode'], 200)
+        self.assertNotIn('isBase64Encoded', plain)
+        self.assertEqual(json.loads(plain['body']), payload)
+
 
 if __name__ == '__main__':
     unittest.main()
