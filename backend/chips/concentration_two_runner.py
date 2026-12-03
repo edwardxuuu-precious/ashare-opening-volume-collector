@@ -150,7 +150,7 @@ def read_verified_v2(store, manifest, members):
 def load_stock(store, manifest, member, axis):
     frame, frame_sha = read_frame(store, manifest, member)
     raw = None
-    if EndpointSource(frame).requires_archive(axis[0]):
+    if frame.get('chip_status') == 'READY' and EndpointSource(frame).requires_archive(axis[0]):
         try:
             raw = store.archive(frame)
         except ValueError as exc:

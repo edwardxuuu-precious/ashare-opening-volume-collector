@@ -37,3 +37,33 @@ class HeartbeatV4(unittest.TestCase):
         self.assertEqual(store.writes.count('data/chips/daily/manifest.json'),1)
         # Only initial state + final checkpoint (not 4x every 20 stocks).
         self.assertLessEqual(store.writes.count('collector/chips/state.json'),2)
+
+    def test_eastmoney_universe_filters_delisted_pending_ipo_bonds_and_future_listings(self):
+        from backend.chips.source import Source
+        base = [
+            {'f2': 10.5, 'f8': 1.0, 'f12': '600001', 'f13': 1, 'f14': 'ActiveSH', 'f26': 19990101, 'f124': 1, 'f148': 1089},
+            {'f2': '-', 'f8': 0.0, 'f12': '000877', 'f13': 0, 'f14': 'SuspendedActive', 'f26': 19990107, 'f124': 1, 'f148': 1089},
+            {'f2': 20.0, 'f8': 1.0, 'f12': '300001', 'f13': 0, 'f14': 'ChiNext', 'f26': 20091030, 'f124': 1, 'f148': 1},
+            {'f2': 30.0, 'f8': 1.0, 'f12': '688001', 'f13': 1, 'f14': 'STAR', 'f26': 20190722, 'f124': 1, 'f148': 577},
+            {'f2': 15.0, 'f8': 1.0, 'f12': '920001', 'f13': 0, 'f14': 'BSEActive', 'f26': 20211115, 'f124': 1, 'f148': 65},
+            {'f2': '-', 'f8': 0.0, 'f12': '000003', 'f13': 0, 'f14': 'PTDelisted', 'f26': 19910703, 'f124': 1, 'f148': 2},
+            {'f2': '-', 'f8': 0.0, 'f12': '301639', 'f13': 0, 'f14': 'PendingIPO', 'f26': '-', 'f124': 1, 'f148': 16},
+            {'f2': '-', 'f8': 0.0, 'f12': '920113', 'f13': 0, 'f14': 'PendingBSE', 'f26': '-', 'f124': 1, 'f148': 1},
+            {'f2': '-', 'f8': 0.0, 'f12': '810011', 'f13': 0, 'f14': 'BSEBond', 'f26': 20250909, 'f124': 1, 'f148': 1},
+            {'f2': 80.0, 'f8': 1.0, 'f12': '920319', 'f13': 0, 'f14': 'FutureIPO', 'f26': 20261203, 'f124': 1, 'f148': 65},
+        ]
+        filler = [{'f2': 5.0, 'f8': 0.5, 'f12': f'{601000+i:06d}', 'f13': 1, 'f14': f'S{i}', 'f26': 20100101, 'f124': 1, 'f148': 1} for i in range(1000)]
+        all_rows = base + filler
+        src = Source()
+        def fake_read(url):
+            pn = int(url.split('pn=')[1].split('&')[0])
+            chunk = all_rows[(pn-1)*100:pn*100]
+            return {'data': {'total': len(all_rows), 'diff': chunk}}, {'url': url}, b'{}'
+        src.read = fake_read
+        stocks, _ = src.universe('2026-12-02')
+        codes = {s['code'] for s in stocks}
+        self.assertEqual(len(stocks), 1005)
+        for keep in ('600001', '000877', '300001', '688001', '920001'):
+            self.assertIn(keep, codes)
+        for drop in ('000003', '301639', '920113', '810011', '920319'):
+            self.assertNotIn(drop, codes)

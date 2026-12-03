@@ -44,11 +44,11 @@ class Source:
         return {'url':url,'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw),
             'ingested_at':datetime.now(timezone.utc).isoformat(),**fields}
 
-    def universe(self):
+    def universe(self, as_of=None):
         rows=[];total=None;receipts=[]
         for pn in range(1,81):
             q=urllib.parse.urlencode({'pn':pn,'pz':100,'po':1,'np':1,'fltt':2,'invt':2,'fid':'f12',
-              'fs':'m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048','fields':'f2,f8,f12,f13,f14,f26,f124'})
+              'fs':'m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048','fields':'f2,f8,f12,f13,f14,f26,f124,f148'})
             v,r,_=self.read('https://push2.eastmoney.com/api/qt/clist/get?'+q);d=v.get('data') or {}
             if total is None: total=d.get('total')
             if not isinstance(total,int) or not 1000<total<15000 or d.get('total')!=total: raise ValueError('UNIVERSE_TOTAL_INVALID')
@@ -56,14 +56,21 @@ class Source:
             if not isinstance(part,list) or not part: raise ValueError('UNIVERSE_PAGE_MISSING')
             rows+=part;receipts.append(r)
             if len(rows)>=total: break
-        stocks=[];seen=set()
+        stocks=[];seen=set();skipped=0
         for x in rows:
             code=str(x['f12']); listed=str(x.get('f26',''))
             if len(code)!=6 or not code.isdigit() or code in seen: raise ValueError('UNIVERSE_DUPLICATE_OR_INVALID')
             seen.add(code)
-            stocks.append({'code':code,'name':x['f14'],'secid':str(x['f13'])+'.'+code,
-                'listed':listed[:4]+'-'+listed[4:6]+'-'+listed[6:] if len(listed)==8 and listed.isdigit() else None})
-        if len(stocks)!=total or not all(any(s['code'].startswith(p) for s in stocks) for p in ('60','00','30','688','9')): raise ValueError('UNIVERSE_COVERAGE_INCOMPLETE')
+            status=x.get('f148')
+            listed_date=listed[:4]+'-'+listed[4:6]+'-'+listed[6:] if len(listed)==8 and listed.isdigit() else None
+            if (isinstance(status,int) and (status & (2 | 16))) or code.startswith('81'):
+                skipped+=1; continue
+            if listed_date is None and x.get('f2') in ('-', None, ''):
+                skipped+=1; continue
+            if as_of and listed_date and listed_date > as_of:
+                skipped+=1; continue
+            stocks.append({'code':code,'name':x['f14'],'secid':str(x['f13'])+'.'+code,'listed':listed_date})
+        if len(stocks)+skipped!=total or not 1000<len(stocks)<15000 or not all(any(s['code'].startswith(p) for s in stocks) for p in ('60','00','30','688','9')): raise ValueError('UNIVERSE_COVERAGE_INCOMPLETE')
         return stocks,receipts
 
     def history(self,stock,as_of,cached=None):

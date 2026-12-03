@@ -905,7 +905,9 @@ def run(store,*,as_of,max_minutes=285,workers=4):
                 stocks,receipt=verified
                 universe_receipts=[receipt]
             else:
-                try:stocks,universe_receipts=source.universe()
+                try:
+                    import inspect
+                    stocks,universe_receipts=(source.universe(as_of) if 'as_of' in inspect.signature(source.universe).parameters else source.universe())
                 except Exception as exc:
                     stocks,universe_receipts=shared_universe(store,as_of,source)
                     universe_receipts[0]['em_refresh_error']=type(exc).__name__

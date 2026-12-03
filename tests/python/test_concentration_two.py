@@ -289,5 +289,35 @@ class TwoGroups(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'HASH_CONFLICT'):
                 runner.run(store, workers=1, publish=True)
 
+    def test_missing_chip_frame_skips_archive_lookup_and_publishes_unknown(self):
+        store = Store(2)
+        missing_code = '999991'
+        frame_key = next(k for k in store.objects if k.endswith(f'/{missing_code}.json'))
+        ready_frame = store.objects[frame_key]
+        store.objects[frame_key] = {
+            'schema': ready_frame['schema'], 'dataset_id': DATASET, 'as_of': ready_frame['as_of'],
+            'security_id': missing_code, 'name': ready_frame['name'], 'model': ready_frame['model'],
+            'unchanged_threshold': None, 'chip_status': 'MISSING',
+            'snapshots': {}, 'history': [], 'reasons': ['SOURCE_OR_MODEL_ERROR:ValueError'],
+        }
+        for row in store.objects[f'data/chips/daily/{DATASET}/screening.json']['rows']:
+            if row['security_id'] == missing_code:
+                row['chip_status'] = 'MISSING'
+        archive_calls = []
+        def fail_on_missing(frame):
+            archive_calls.append(frame['security_id'])
+            if not frame.get('source', {}).get('sha256'):
+                raise ValueError('HISTORY_SOURCE_HASH_REQUIRED')
+            return None
+        store.archive = fail_on_missing
+        result = runner.run(store, workers=1, publish=True, progress=lambda _: None)
+        self.assertEqual(result['outcome'], 'COMMITTED')
+        self.assertTrue(result['publication_verified'])
+        self.assertNotIn(missing_code, archive_calls)
+        doc = store.objects[result['final_key']]
+        missing_row = next(r for r in doc['rows'] if r['security_id'] == missing_code)
+        self.assertEqual(missing_row['groups'], {'20': 'UNKNOWN', 'LONG': 'UNKNOWN'})
+        self.assertEqual(missing_row['streak_boundary']['reason'], 'MODEL_NOT_READY')
+
 
 if __name__ == '__main__': unittest.main()
