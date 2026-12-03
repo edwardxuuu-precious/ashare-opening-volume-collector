@@ -59,6 +59,23 @@ def accepts_gzip(header):
     return qualities.get('gzip', qualities.get('*', 0)) > 0
 
 
+GZIP_PASSTHROUGH_MIN_BYTES = 32768
+
+
+def passthrough_gzip_response(raw, accept_encoding):
+    """Serve pre-gzipped verified private S3 payloads without gunzip/parse/re-gzip."""
+    if len(raw) < GZIP_PASSTHROUGH_MIN_BYTES or raw[:2] != b'\x1f\x8b' or not accepts_gzip(accept_encoding):
+        return None
+    result = response(200, None)
+    result['headers']['vary'] = 'Origin, Accept-Encoding'
+    result['headers']['content-encoding'] = 'gzip'
+    result['body'] = base64.b64encode(raw).decode('ascii')
+    result['isBase64Encoded'] = True
+    if len(json.dumps(result, ensure_ascii=True).encode('utf-8')) > 5900000:
+        return response(413, {'error': '行情数据响应过大，请使用支持 gzip 压缩传输的客户端。'})
+    return result
+
+
 def data_response(data, accept_encoding):
     """Keep large stock-day data below Lambda's synchronous response envelope limit."""
     result = response(200, data)
@@ -296,6 +313,9 @@ def handle_request(event, context, issued_cookies):
                 raw = obj['Body'].read(16 * 1024 * 1024 + 1)
                 if len(raw) > 16 * 1024 * 1024:
                     raise ValueError('Triangle stored payload exceeds its bound')
+                fast = passthrough_gzip_response(raw, headers.get('accept-encoding', ''))
+                if fast is not None:
+                    return fast
                 if raw[:2] == b'\x1f\x8b':
                     with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
                         raw = stream.read(16 * 1024 * 1024 + 1)
@@ -310,6 +330,9 @@ def handle_request(event, context, issued_cookies):
             try:
                 obj = s3.get_object(Bucket=BUCKET, Key=path.lstrip('/'))
                 raw = obj['Body'].read()
+                fast = passthrough_gzip_response(raw, headers.get('accept-encoding', ''))
+                if fast is not None:
+                    return fast
                 if raw[:2] == b'\x1f\x8b':
                     raw = gzip.decompress(raw)
                 return data_response(json.loads(raw), headers.get('accept-encoding', ''))
@@ -323,6 +346,9 @@ def handle_request(event, context, issued_cookies):
             try:
                 obj = s3.get_object(Bucket=BUCKET, Key=path.lstrip('/'))
                 raw = obj['Body'].read()
+                fast = passthrough_gzip_response(raw, headers.get('accept-encoding', ''))
+                if fast is not None:
+                    return fast
                 if raw[:2] == b'\x1f\x8b':
                     raw = gzip.decompress(raw)
                 return data_response(json.loads(raw), headers.get('accept-encoding', ''))
@@ -398,6 +424,8 @@ def handle_request(event, context, issued_cookies):
         if method=='GET' and re.fullmatch(r'/data/golden-workbench/(?:(?:manifest|status)\.json|[a-f0-9]{16}/(?:manifest|sh000001|\d{6})\.json)',path):
             try:
                 obj=s3.get_object(Bucket=BUCKET,Key=path.lstrip('/')); raw=obj['Body'].read()
+                fast=passthrough_gzip_response(raw,headers.get('accept-encoding',''))
+                if fast is not None: return fast
                 if raw[:2]==b'\x1f\x8b': raw=gzip.decompress(raw)
                 return data_response(json.loads(raw),headers.get('accept-encoding',''))
             except ClientError as exc:
@@ -426,6 +454,9 @@ def handle_request(event, context, issued_cookies):
             try:
                 obj = s3.get_object(Bucket=BUCKET, Key=path.lstrip('/'))
                 raw = obj['Body'].read()
+                fast = passthrough_gzip_response(raw, headers.get('accept-encoding', ''))
+                if fast is not None:
+                    return fast
                 if raw[:2] == b'\x1f\x8b':
                     raw = gzip.decompress(raw)
                 return data_response(json.loads(raw), headers.get('accept-encoding', ''))

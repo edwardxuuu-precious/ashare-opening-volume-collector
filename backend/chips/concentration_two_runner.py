@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 import hashlib
 import json
 from pathlib import Path
@@ -206,6 +207,7 @@ def run(store, *, dataset=None, max_minutes=20, workers=2, publish=False, out=No
         rows = {row['security_id']: row for row in migrated}
     else:
         pool = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
+        io_pool = ThreadPoolExecutor(max_workers=min(8, workers * 2)) if workers > 1 else None
         pending = {}; ready = []; records = {}
         def completed(stock, state):
             frame, raw, binding, previous, parent, index, chain = stock
@@ -267,11 +269,26 @@ def run(store, *, dataset=None, max_minutes=20, workers=2, publish=False, out=No
                         reused_legacy_rows.update(record['binding']['security_id'] for record in chunk['records']
                             if any(entry['node']['input_fingerprint'] == legacy['input_fingerprint'] for entry in record['chain']))
                     continue
-                stocks = iter(batch); exhausted = False; records = {}
+                stocks = iter(batch); exhausted = False; records = {}; load_queue = deque()
+                def fill_loads():
+                    while io_pool is not None and len(load_queue) < workers * 3 and clock() < deadline - RPC_DRAIN_SECONDS:
+                        member = next(stocks, None)
+                        if member is None:
+                            break
+                        load_queue.append(io_pool.submit(load_stock, store, manifest, member, axis))
+                fill_loads()
                 while clock() < deadline - RPC_DRAIN_SECONDS:
                     while len(pending) < workers and clock() < deadline - RPC_DRAIN_SECONDS:
                         if ready:
                             stock = ready.pop(0)
+                        elif io_pool is not None:
+                            fill_loads()
+                            if not load_queue:
+                                exhausted = True
+                                break
+                            frame, raw, binding = load_queue.popleft().result()
+                            fill_loads()
+                            stock = frame, raw, binding, None, None, 0, []
                         else:
                             member = next(stocks, None)
                             if member is None:
@@ -302,6 +319,8 @@ def run(store, *, dataset=None, max_minutes=20, workers=2, publish=False, out=No
         except (BudgetExpired, TimeoutError):
             return checkpoint()
         finally:
+            if io_pool:
+                io_pool.shutdown(wait=False, cancel_futures=True)
             if pool:
                 pool.shutdown(wait=False, cancel_futures=True)
     document = concentration_document(manifest, list(rows.values()), input_fingerprint=fingerprint, lineage=lineage)
