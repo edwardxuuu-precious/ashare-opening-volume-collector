@@ -214,7 +214,7 @@ class LateHandoffs(unittest.TestCase):
             self.assertEqual(result['should_run'],'false' if m and m['as_of']==DAY else 'true')
 
     def test_verify_main_reads_only_manifest_and_never_claims_a_marker(self):
-        event={'action':'completed','workflow_run':{'status':'completed','name':g.WORKFLOW,
+        event={'action':'completed','workflow_run':{'status':'completed','conclusion':'success','name':g.WORKFLOW,
             'head_branch':'main','head_repository':{'full_name':g.REPOSITORY}}}
         reads=[]
         def read(_client,_bucket,key):reads.append(key);return partial()

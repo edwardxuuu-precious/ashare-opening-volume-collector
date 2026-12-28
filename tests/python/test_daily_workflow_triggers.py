@@ -7,22 +7,25 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 REPO = 'edwardxuuu-precious/ashare-opening-volume-collector'
 WORKFLOWS = {
+    'chips.yml': 'DISABLE_CHIPS_UPDATE',
     'trend-volume.yml': 'DISABLE_TREND_VOLUME_UPDATE',
     'golden-projection.yml': 'DISABLE_GOLDEN_PROJECTION_UPDATE',
     'golden.yml': 'DISABLE_GOLDEN_UPDATE',
 }
 
 
-def permits(text, *, event='workflow_run', branch='main', repository=REPO, disabled='', conclusion='failure', ref='refs/heads/main'):
+def permits(text, *, event='workflow_run', branch='main', repository=REPO, disabled='', conclusion='success',
+            ref='refs/heads/main', automatic_origin=''):
     expression = re.search(r'^    if: >-\n(.*?)^    runs-on:', text, re.M | re.S).group(1)
     values = {
+        'inputs.automatic_origin': automatic_origin,
         'github.ref': ref, 'github.event_name': event,
         'github.event.workflow_run.head_branch': branch,
         'github.event.workflow_run.head_repository.full_name': repository,
         'github.event.workflow_run.conclusion': conclusion,
         **{'vars.' + variable: disabled for variable in WORKFLOWS.values()},
     }
-    expression = re.sub(r'\b(?:github|vars)\.[\w.]+', lambda match: repr(values[match[0]]), expression)
+    expression = re.sub(r'\b(?:github|vars|inputs)\.[\w.]+', lambda match: repr(values[match[0]]), expression)
     node = ast.parse(' '.join(expression.replace('&&', ' and ').replace('||', ' or ').split()), mode='eval')
 
     def evaluate(node):
@@ -40,26 +43,31 @@ def permits(text, *, event='workflow_run', branch='main', repository=REPO, disab
 
 
 class DailyWorkflowTriggers(unittest.TestCase):
-    def test_committed_sources_are_checked_after_any_trusted_chip_completion(self):
+    def test_only_successful_trusted_upstream_runs_trigger_followups(self):
         for filename in WORKFLOWS:
             text = (ROOT / '.github/workflows' / filename).read_text(encoding='utf-8')
-            for conclusion in ('success', 'failure', 'cancelled', 'timed_out'):
+            for conclusion in ('success', 'failure', 'cancelled', 'timed_out', 'skipped', None):
                 with self.subTest(workflow=filename, conclusion=conclusion):
-                    self.assertTrue(permits(text, conclusion=conclusion))
-            self.assertIn('workflows: [Daily whole-market chip estimates]', text)
+                    self.assertEqual(permits(text, conclusion=conclusion), conclusion == 'success')
+            upstream = ('Collect opening volume into private storage' if filename == 'chips.yml'
+                        else 'Daily whole-market chip estimates')
+            self.assertIn(f'workflows: [{upstream}]', text)
             self.assertIn('types: [completed]', text)
 
     def test_automatic_events_keep_stop_branch_and_repository_boundaries(self):
         for filename in WORKFLOWS:
             text = (ROOT / '.github/workflows' / filename).read_text(encoding='utf-8')
             with self.subTest(workflow=filename):
-                self.assertTrue(permits(text, event='schedule'))
+                self.assertTrue(permits(text, event='schedule', conclusion=None))
+                if filename == 'chips.yml':
+                    self.assertTrue(permits(text, event='workflow_dispatch', automatic_origin='aws-watchdog', conclusion=None))
+                    self.assertFalse(permits(text, event='workflow_dispatch', automatic_origin='aws-watchdog', disabled='true'))
                 self.assertFalse(permits(text, disabled='true'))
                 self.assertFalse(permits(text, event='schedule', disabled='true'))
                 self.assertFalse(permits(text, branch='feature'))
                 self.assertFalse(permits(text, repository='someone/fork'))
                 self.assertFalse(permits(text, ref='refs/heads/feature'))
-                self.assertTrue(permits(text, event='workflow_dispatch', disabled='true'))
+                self.assertTrue(permits(text, event='workflow_dispatch', disabled='true', conclusion=None))
                 self.assertFalse(permits(text, event='workflow_dispatch', ref='refs/heads/feature'))
 
     def test_canonical_workflows_preserve_fallback_schedules(self):
@@ -67,7 +75,14 @@ class DailyWorkflowTriggers(unittest.TestCase):
             text = (ROOT / '.github/workflows' / filename).read_text(encoding='utf-8')
             with self.subTest(workflow=filename):
                 self.assertIn('  schedule:', text)
-                if filename != 'golden.yml': self.assertIn("cron: '40 13,18 * * 1-5'", text)
+                if filename == 'chips.yml':
+                    for cron in ('40 7 * * *', '20 13 * * *', '20 18 * * *'):
+                        self.assertIn(f"cron: '{cron}'", text)
+                elif filename == 'golden.yml':
+                    for cron in ('45 7 * * 1-5', '15 8,9,12 * * 1-5'):
+                        self.assertIn(f"cron: '{cron}'", text)
+                else:
+                    self.assertIn("cron: '40 13,18 * * 1-5'", text)
 
 
 if __name__ == '__main__':

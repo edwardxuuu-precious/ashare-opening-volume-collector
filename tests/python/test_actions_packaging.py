@@ -149,6 +149,9 @@ class ActionsPackagingTests(unittest.TestCase):
                                  for name in manifest for part in Path(name).parts))
             self.assertNotIn('backend/server/service.py',manifest)
             self.assertNotIn('deploy/auth/accounts.py',manifest)
+            for name in ('chips.yml', 'golden.yml', 'golden-projection.yml', 'trend-volume.yml'):
+                self.assertIn("github.event.workflow_run.conclusion == 'success'",
+                              (out/'.github/workflows'/name).read_text())
             for name in PUBLIC_WORKFLOWS:
                 self.assertEqual((out/'.github/workflows'/name).read_bytes(),
                                  (root/'.github/workflows'/name).read_bytes())

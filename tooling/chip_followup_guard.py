@@ -181,6 +181,7 @@ def collector_progress(status, day, generated, now):
 def trusted_event(event):
     run = event.get('workflow_run', {})
     if (event.get('action') != 'completed' or run.get('status') != 'completed'
+        or run.get('conclusion') != 'success'
         or run.get('name') != WORKFLOW or run.get('head_branch') != 'main'
         or (run.get('head_repository') or {}).get('full_name') != REPOSITORY):
         raise ValueError('UNTRUSTED_COLLECTOR_COMPLETION')

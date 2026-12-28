@@ -48,12 +48,14 @@ class PublisherState:
         temp.write_bytes(canonical({'version': 1, 'bucket': self.bucket, 'receipts': self.receipts}))
         temp.replace(self.path)
 
-    def record(self, key, sha256, semantic=None, generated_at=None):
+    def record(self, key, sha256, semantic=None, generated_at=None, *, refresh_digest=None):
         value = {'sha256': sha256}
         if semantic is not None:
             value['semantic'] = semantic
         if generated_at is not None:
             value['generatedAt'] = generated_at
+        if refresh_digest is not None:
+            value['refreshDigest'] = refresh_digest
         self.receipts[key] = value
         self.save()
 
@@ -86,3 +88,18 @@ def checkpoint_digest(out):
     out = Path(out)
     parts = [(str(path.relative_to(out)), file_digest(path)) for path in checkpoint_members(out)]
     return digest_bytes(canonical(parts)), parts
+
+
+def refresh_checkpoint_digest(out, members):
+    """Compare recovery data after successful standalone refresh-state/status writes."""
+    parts = dict(members)
+    # The runner restores workerState from the SHA-bound Actions state. Only
+    # dates are used from the refresh report for an unbound fallback restore.
+    report = json.loads((out / 'run-status.json').read_bytes())
+    parts['run-status.json'] = digest_bytes(canonical(report['dates']))
+    cache = json.loads((out / 'refresh-state.json').read_bytes())
+    cache.pop('updatedAt', None)
+    for target in cache['targets'].values():
+        target.get('summary', {}).pop('lastAttemptedAt', None)
+    parts['refresh-state.json'] = digest_bytes(canonical(cache))
+    return digest_bytes(canonical(parts))

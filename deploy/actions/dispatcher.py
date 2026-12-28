@@ -20,6 +20,7 @@ CHIP_WORKFLOW = "chips.yml"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 STATE_KEY = "collector/dispatcher-state.json"
 BACKOFF_MINUTES = (5, 15, 30)
+CATCHUP_FAILURE_LIMIT = 5
 ACTIVE_STATUSES = ("in_progress", "queued", "waiting", "pending", "requested")
 # This Lambda ships without the collector package. Keep the rollout boundary
 # aligned with scripts.reconciliation.PRICE_REQUIRED_FROM (contract-tested).
@@ -82,7 +83,24 @@ def six_month_start(today):
     return date(year, month, min(current.day, calendar.monthrange(year, month)[1])).isoformat()
 
 
-def choose_work(status, phase, now):
+def backlog(target):
+    # Count only durable gaps. Attempt timestamps advance even on an empty run.
+    return {key: target[key] for key in ("unprocessedCount", "pendingCount", "priceMissing")
+            if type(target.get(key)) is int and target[key] >= 0}
+
+
+def made_progress(record, current):
+    before = record.get("backlog")
+    return (isinstance(before, dict) and before.keys() == current.keys() and
+            before != current and all(current[k] <= before[k] for k in current))
+
+
+def catchup_blocked(record, target):
+    return (count(record.get("failures")) >= CATCHUP_FAILURE_LIMIT and
+            not made_progress(record, backlog(target)))
+
+
+def choose_work(status, phase, now, attempts=None):
     """Return one bounded target, or the reason why a dispatch is not due."""
     if phase not in ("opening", "close", "catchup", "watchdog"):
         raise ValueError("Unknown schedule phase")
@@ -169,6 +187,11 @@ def choose_work(status, phase, now):
                       ((retry_at := instant(targets.get(day, {}).get("nextRetryAt"))) and now < retry_at)]
         if not candidates:
             return None, "source_retry_not_due"
+        if attempts:
+            candidates = [day for day in candidates if not catchup_blocked(
+                attempts.get("catchup:" + day, {}), targets.get(day, {}))]
+            if not candidates:
+                return None, "catchup_failure_limit"
         # A latest-day provider hole must not consume every run forever. Rotate
         # due targets by their last real attempt; missing attempts come first,
         # with the newest date breaking ties in the already-sorted candidates.
@@ -272,10 +295,14 @@ def read_ledger(s3, bucket):
 
 
 def trim_ledger(ledger, now):
-    threshold = (now.astimezone(SHANGHAI).date() - timedelta(days=14)).isoformat()
+    today = now.astimezone(SHANGHAI).date()
+    threshold = (today - timedelta(days=14)).isoformat()
+    start = six_month_start(today.isoformat())
     ledger.update(version=2, updatedAt=iso(now))
     ledger["attempts"] = {key: value for key, value in ledger.get("attempts", {}).items()
-                          if str(value.get("lastDispatchAt", ""))[:10] >= threshold}
+                          if str(value.get("lastDispatchAt", ""))[:10] >= threshold or
+                          (key.startswith("catchup:") and start <= key[8:] <= today.isoformat()
+                           and count(value.get("failures")) >= CATCHUP_FAILURE_LIMIT)}
 
 
 class GitHub:
@@ -365,8 +392,14 @@ def dispatch_once(event, s3, bucket, github_factory, now):
         if expires > now.timestamp():
             return {"dispatched": False, "reason": "production_writer_active"}
     ledger, etag = read_ledger(s3, bucket)
-    key = work["phase"] + ":" + work["target_date"]
     attempts = ledger.setdefault("attempts", {})
+    if work["phase"] == "catchup":
+        # Only read the ledger for due work. Rotate past tripped dates before
+        # minting a token, including pre-upgrade records without a baseline.
+        work, reason = choose_work(status, phase, now, attempts)
+        if work is None:
+            return {"dispatched": False, "reason": reason}
+    key = work["phase"] + ":" + work["target_date"]
     record = attempts.setdefault(key, {})
     next_attempt = instant(record.get("nextAttemptAt"))
     if next_attempt and now < next_attempt:
@@ -374,17 +407,27 @@ def dispatch_once(event, s3, bucket, github_factory, now):
     github = github_factory()
     if github.active():
         return {"dispatched": False, "reason": "github_run_active"}
+    progressed = False
+    if work["phase"] == "catchup":
+        target = (status.get("targets") or {}).get(work["target_date"], {})
+        current = backlog(target)
+        progressed = made_progress(record, current)
+        if progressed:
+            record["failures"] = 0
+        record["backlog"] = current
     if record.get("runId") and record.get("observedRunId") != record["runId"]:
         run = github.run(record["runId"])
         if run.get("status") != "completed":
             return {"dispatched": False, "reason": "github_run_not_completed"}
         record["observedRunId"] = record["runId"]
-        if run.get("conclusion") != "success":
+        if run.get("conclusion") != "success" and not progressed:
             record["failures"] = count(record.get("failures")) + 1
             delay = BACKOFF_MINUTES[min(record["failures"] - 1, 2)]
             completed = instant(run.get("updated_at")) or now
             record["nextAttemptAt"] = iso(completed + timedelta(minutes=delay))
             etag = save_state(s3, bucket, ledger, etag)
+            if work["phase"] == "catchup" and record["failures"] >= CATCHUP_FAILURE_LIMIT:
+                return {"dispatched": False, "reason": "catchup_failure_limit"}
             if now < instant(record["nextAttemptAt"]):
                 return {"dispatched": False, "reason": "failed_run_backoff", "nextAttemptAt": record["nextAttemptAt"]}
         else:

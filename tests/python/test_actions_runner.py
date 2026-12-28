@@ -338,6 +338,33 @@ class ActionsRestoreTests(unittest.TestCase):
         self.assertTrue(report['boundRunnerState'])
         self.assertTrue(json.loads((self.root/'worker-state.json').read_text())['historyTraversalCompleted'])
         self.assertTrue((self.root/'publisher-state.json').exists())
+    def test_refresh_only_telemetry_preserves_bound_archive_and_rechecks_remote_hash(self):
+        self.restore(phase='catchup', target_date=DAY)
+        out = self.root / 'data'
+        pub = runner.worker.Publisher(self.client, BUCKET, out)
+        self.assertTrue(pub.save_checkpoint(refresh=True))
+        sha = pub.state.receipts[runner.ARCHIVE_KEY]['sha256']
+        runner.save_actions_state(self.client, BUCKET, self.root)
+        self.root = self.root.parent / 'resume'
+        self.assertTrue(self.restore(phase='catchup', target_date=DAY)['boundRunnerState'])
+        out = self.root / 'data'
+        cache = json.loads((out/'refresh-state.json').read_bytes())
+        cache['updatedAt'] = '2026-09-05T07:00:00+08:00'
+        cache['targets'][DAY]['summary']['lastAttemptedAt'] = cache['updatedAt']
+        runner.private_json(out/'refresh-state.json', cache)
+        runner.private_json(out/'run-status.json', dict(dates=[DAY], elapsedSeconds=15))
+        pub = runner.worker.Publisher(self.client, BUCKET, out)
+        pub.put_json('collector/refresh-state.json', cache)
+        self.assertFalse(pub.save_checkpoint(refresh=True))
+        runner.save_actions_state(self.client, BUCKET, self.root)
+        self.assertEqual(json.loads(self.client.objects[runner.STATE_KEY])['checkpointSha256'], sha)
+        self.client.metadata[runner.ARCHIVE_KEY]['sha256'] = '0'*64
+        self.assertTrue(runner.worker.Publisher(self.client, BUCKET, out).save_checkpoint(refresh=True))
+        # Dispatch/hold mutations must survive even before a single fetch finishes.
+        cache['targets'][DAY]['attempts'] = {CODE: dict(committed=False, dispatchedAt=cache['updatedAt'])}
+        runner.private_json(out/'refresh-state.json', cache)
+        self.assertTrue(runner.worker.Publisher(self.client, BUCKET, out).save_checkpoint(refresh=True))
+
     def test_stale_actions_state_falls_back_to_private_current_status(self):
         self.client.set(runner.STATE_KEY,dict(version=1,bucket=BUCKET,checkpointSha256='0'*64,workerState=dict(historyTraversalCompleted=True)))
         report=self.restore()
