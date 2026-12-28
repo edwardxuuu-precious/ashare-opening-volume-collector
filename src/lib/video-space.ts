@@ -10,10 +10,24 @@ import {
 } from './video-space-auto.ts';
 
 export type VideoCode = '300502' | '300308' | '300394';
+export type VideoIndexCode = 'sh000001' | 'sz399006';
+export type VideoEtfCode = '588170';
+export type VideoSymbolKind = 'pilot' | 'index' | 'etf' | 'stock';
+export type VideoSymbolEntry = {
+  readonly code: string;
+  readonly name: string;
+  readonly kind: VideoSymbolKind;
+  readonly group: 'pilot' | 'index' | 'requested' | 'rising';
+  readonly note?: string;
+};
+export type StockCatalogItem = {
+  readonly code: string;
+  readonly name: string;
+};
 type Endpoint = { readonly date: string; readonly field: 'high' | 'low' };
 export type VideoScenario = {
   readonly id: string;
-  readonly code: VideoCode;
+  readonly code: string;
   readonly label: string;
   readonly high: Endpoint;
   readonly low: Endpoint;
@@ -160,6 +174,115 @@ export const videoScenarios: readonly VideoScenario[] = [
     reason: '早峰与刺破低点组合，保留端点差异，不按结果筛选。',
   },
 ];
+export const videoExtendedScenarios: readonly VideoScenario[] = [
+  {
+    id: 'SZ399006_PDF_NOV21',
+    code: 'sz399006',
+    label: '11/21 复现基线 · 7/30低至8/18高',
+    high: high('2026-08-18'),
+    low: low('2026-07-30'),
+    primary: true,
+    reason:
+      '按 11/21 创业板指日线分段复现文档人工固定 7/30 低点 3158.1393 与 8/18 高点 3747.5284。',
+  },
+];
+export const videoExtendedSymbols: readonly VideoSymbolEntry[] = [
+  {
+    code: 'sh000001',
+    name: '上证指数',
+    kind: 'index',
+    group: 'index',
+    note: '大盘基准 · 每日更新',
+  },
+  {
+    code: 'sz399006',
+    name: '创业板指',
+    kind: 'index',
+    group: 'index',
+    note: '含11/21基线 · 每日更新',
+  },
+  {
+    code: '588170',
+    name: '科创半导体ETF',
+    kind: 'etf',
+    group: 'index',
+    note: '420根不复权日线',
+  },
+  {
+    code: '300386',
+    name: '飞天诚信',
+    kind: 'stock',
+    group: 'requested',
+    note: '近期强势 · 20日+45%',
+  },
+  {
+    code: '300579',
+    name: '数字认证',
+    kind: 'stock',
+    group: 'requested',
+    note: '近期强势 · 20日+39%',
+  },
+  {
+    code: '301229',
+    name: '纽泰格',
+    kind: 'stock',
+    group: 'requested',
+    note: '近期强势 · 20日+43%',
+  },
+  {
+    code: '603926',
+    name: '铁流股份',
+    kind: 'stock',
+    group: 'rising',
+    note: '4涨停 · 60日+75%',
+  },
+  {
+    code: '002212',
+    name: '天融信',
+    kind: 'stock',
+    group: 'rising',
+    note: '4涨停 · 20日+59%',
+  },
+  {
+    code: '002104',
+    name: '恒宝股份',
+    kind: 'stock',
+    group: 'rising',
+    note: '4涨停 · 20日+58%',
+  },
+  {
+    code: '002101',
+    name: '广东鸿图',
+    kind: 'stock',
+    group: 'rising',
+    note: '4连板 · 20日+50%',
+  },
+];
+export function scenariosForSymbol(code: string): readonly VideoScenario[] {
+  return [...videoScenarios, ...videoExtendedScenarios].filter(
+    (s) => s.code === code,
+  );
+}
+export function isPilotCode(code: string): code is VideoCode {
+  return videoStocks.some((s) => s.code === code);
+}
+export function isIndexCode(code: string): code is VideoIndexCode {
+  return code === 'sh000001' || code === 'sz399006';
+}
+export function isEtfCode(code: string): code is VideoEtfCode {
+  return code === '588170';
+}
+export function resolveSymbolName(
+  code: string,
+  catalog: readonly StockCatalogItem[] = [],
+): string {
+  return (
+    videoStocks.find((s) => s.code === code)?.name ??
+    videoExtendedSymbols.find((s) => s.code === code)?.name ??
+    catalog.find((s) => s.code === code)?.name ??
+    code
+  );
+}
 export type VideoBar = {
   readonly date: string;
   readonly open: string;
@@ -174,17 +297,20 @@ export type VideoManifest = {
   readonly asOf: string;
 };
 type Frame = VideoManifest & {
-  readonly code: VideoCode;
+  readonly code: string;
   readonly history: readonly VideoBar[];
   readonly sourceSha: string;
-  readonly provider: 'THS_UNADJUSTED';
+  readonly provider: 'THS_UNADJUSTED' | 'BAOSTOCK_INDEX';
 };
 export type VerifiedVideoStock = {
-  readonly code: VideoCode;
+  readonly code: string;
+  readonly name?: string;
+  readonly symbolKind?: VideoSymbolKind;
+  readonly provider?: 'THS_UNADJUSTED' | 'BAOSTOCK_INDEX';
   readonly asOf: string;
   readonly dataset: string;
   readonly sourceDataset: string;
-  readonly frozen: Frame;
+  readonly frozen: Frame | null;
   readonly history: readonly VideoBar[];
   readonly autoHistory?:
     | { kind: 'ready'; history: readonly VideoBar[]; historyStartDate: string }
@@ -328,9 +454,62 @@ export function parseVideoManifest(value: unknown): VideoManifest {
   const dataset = batch(v.dataset_id);
   return { dataset, sourceDataset: dataset, asOf: date(v.as_of) };
 }
+export function parseGoldenManifest(value: unknown): VideoManifest {
+  const v = object(value);
+  if (v.schema !== 'stock.golden-projection.daily.manifest.v1')
+    throw Error('指数画线批次格式不匹配，待核。');
+  return {
+    dataset: batch(v.dataset_id),
+    sourceDataset: batch(v.index_source_dataset_id),
+    asOf: date(v.as_of),
+  };
+}
+export function parseStockCatalog(value: unknown): readonly StockCatalogItem[] {
+  const v = object(value);
+  if (!Array.isArray(v.rows)) throw Error('股票清单格式无效，待核。');
+  const seen = new Set<string>();
+  const rows: StockCatalogItem[] = [];
+  for (const item of v.rows) {
+    if (!isObject(item)) continue;
+    const code = typeof item.code === 'string' ? item.code.trim() : '';
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    if (!/^\d{6}$/.test(code) || !name || seen.has(code)) continue;
+    seen.add(code);
+    rows.push({ code, name });
+  }
+  return rows;
+}
+function parseHistoryBars(value: unknown, expectedAsOf: string): readonly VideoBar[] {
+  if (!Array.isArray(value) || !value.length)
+    throw Error('日线缺失，待核。');
+  const history = value.map((raw: unknown): VideoBar => {
+    const b = object(raw);
+    const bar = {
+      date: date(b.date),
+      open: decimal(b.open),
+      high: decimal(b.high),
+      low: decimal(b.low),
+      close: decimal(b.close),
+      volume_shares: decimal(b.volume_shares, true),
+    };
+    if (
+      Number(bar.low) > Math.min(Number(bar.open), Number(bar.close)) ||
+      Number(bar.high) < Math.max(Number(bar.open), Number(bar.close)) ||
+      Number(bar.low) > Number(bar.high)
+    )
+      throw Error('OHLC范围不一致，待核。');
+    return bar;
+  });
+  if (
+    history.some((b, i) => i > 0 && b.date <= history[i - 1].date) ||
+    history.at(-1)?.date !== expectedAsOf
+  )
+    throw Error('日线日期重复、倒序或末日不一致，待核。');
+  return history;
+}
 export function parseVideoFrame(
   value: unknown,
-  code: VideoCode,
+  code: string,
   expected: VideoManifest,
   frozen = false,
 ): Frame {
@@ -355,36 +534,41 @@ export function parseVideoFrame(
     source.provider !== 'THS_UNADJUSTED'
   )
     throw Error('股票、数据格式、批次、日期或不复权来源不一致，待核。');
-  if (!Array.isArray(v.history) || !v.history.length)
-    throw Error('日线缺失，待核。');
-  const history = v.history.map((raw: unknown): VideoBar => {
-    const b = object(raw);
-    const bar = {
-      date: date(b.date),
-      open: decimal(b.open),
-      high: decimal(b.high),
-      low: decimal(b.low),
-      close: decimal(b.close),
-      volume_shares: decimal(b.volume_shares, true),
-    };
-    if (
-      Number(bar.low) > Math.min(Number(bar.open), Number(bar.close)) ||
-      Number(bar.high) < Math.max(Number(bar.open), Number(bar.close)) ||
-      Number(bar.low) > Number(bar.high)
-    )
-      throw Error('OHLC范围不一致，待核。');
-    return bar;
-  });
-  if (
-    history.some((b, i) => i > 0 && b.date <= history[i - 1].date) ||
-    history.at(-1)?.date !== expected.asOf
-  )
-    throw Error('日线日期重复、倒序或末日不一致，待核。');
+  const history = parseHistoryBars(v.history, expected.asOf);
   return {
     ...expected,
     code,
     history,
     provider: source.provider,
+    sourceSha: sha(source.sha256),
+  };
+}
+export function parseIndexFrame(
+  value: unknown,
+  code: VideoIndexCode,
+  expected: VideoManifest,
+): Frame {
+  const v = object(value),
+    source = object(v.source);
+  const identityValid =
+    v.schema === 'stock.golden-projection.daily.stock.v1' &&
+    v.code === code &&
+    v.dataset_id === expected.dataset &&
+    v.source_dataset_id === expected.sourceDataset &&
+    v.as_of === expected.asOf &&
+    source.provider === 'BAOSTOCK_INDEX' &&
+    source.adjustment === 'INDEX_NOT_ADJUSTED' &&
+    source.last_bar_date === expected.asOf &&
+    source.key ===
+      `data/golden-projection/daily/index-snapshots/${expected.sourceDataset}/${code}.json`;
+  if (!identityValid)
+    throw Error('指数代码、批次、日期或不复权来源不一致，待核。');
+  const history = parseHistoryBars(v.history, expected.asOf);
+  return {
+    ...expected,
+    code,
+    history,
+    provider: 'BAOSTOCK_INDEX',
     sourceSha: sha(source.sha256),
   };
 }
@@ -466,6 +650,9 @@ export async function verifyVideoStock({
   }
   return {
     code,
+    name: registry.name,
+    symbolKind: 'pilot',
+    provider: 'THS_UNADJUSTED',
     asOf: latest.asOf,
     dataset: latest.dataset,
     sourceDataset: latest.sourceDataset,
@@ -473,41 +660,68 @@ export async function verifyVideoStock({
     history: latest.history,
   };
 }
-const AUTO_DATASET = '105823211e44568a';
+export const AUTO_DATASET = 'd570337576bcd4a5';
+const AUTO_AS_OF = '2026-11-02';
+const AUTO_START_DATE = '2024-10-11';
 const AUTO_PINS: Record<VideoCode, { sourceSha: string; historySha: string }> =
   {
     '300502': {
       sourceSha:
-        'c3fb2943b2cc4e1f90baf3fa140c93ffaaa88c57f6da81bb57a74b1f7783be79',
+        '2652aac09fa166cf74585abdd69e1afbf673c3b7dc9d3c13101454d4efddf367',
       historySha:
-        '0ccf61101e49ab048c6b16d6f3ffb6db7728ff6ebc9f80dd77e8b74281b4827a',
+        '731fb19157d67d0bed922b770b81007f0bfed7f075b2d420c5e1aa633ba44fab',
     },
     '300308': {
       sourceSha:
-        'bf6f0e3c93f5b51c83326ced2406f8a22121abd1852100e62b2e0ed953967910',
+        '1f822d275032c3f49aab5e223e36af61a40ede379a885a659b2fcc5d50000950',
       historySha:
-        'a5299f232d1701d0f053986b45cc3778d99ca5eb6f577eb947f7ec094c4f2993',
+        'f8b2270f9794bbd389b2f6680fc27d7679ff8363af4997e5efe1d7a3d40795a1',
     },
     '300394': {
       sourceSha:
-        '6df30c02d03e4e0fe2752b04477362c434f58c47f5d985b297fe18bb19014b53',
+        '867b729991a538e7294943595dfc1e64a4463b66767a5a7e0e7aefcd7b6ecf78',
       historySha:
-        '6835b177a7d8cac7ecbe22736a6d447799dc793c10d6e40915c5cf3bab43a8fa',
+        '9d6f6cd327d542e50d16b7cfe642c3c8fcff5738ebab68d2002bf40cc0d85bba',
     },
   };
-export async function verifyAutoHistory(
-  code: VideoCode,
-  seedInput: unknown,
-  latestInput: unknown,
-  manifest: VideoManifest,
-): Promise<readonly VideoBar[]> {
-  const seed = parseVideoFrame(seedInput, code, {
-    dataset: AUTO_DATASET,
-    sourceDataset: AUTO_DATASET,
-    asOf: '2026-11-06',
-  });
-  const latest = parseVideoFrame(latestInput, code, manifest);
-  const tuples = seed.history.map((b) => [
+const FROZEN_INDEX_SOURCE = '3a47e74bd5ade988';
+const FROZEN_INDEX_PINS: Record<
+  VideoIndexCode,
+  { name: string; sourceSha: string; historySha: string }
+> = {
+  sh000001: {
+    name: '上证指数',
+    sourceSha:
+      '57972493181deef3b73caba5a5d6ef0d8a2853c3e7d51a00b7e240ed87ed3a1b',
+    historySha:
+      'b533b9e72f71e98ce53a6b8b73a8410f541095e35b38a4f6f904d2e21262cc0a',
+  },
+  sz399006: {
+    name: '创业板指',
+    sourceSha:
+      '596662f1a6189654b696cd5e217ac0c9b342686d4b63afd06fa9973916f03c01',
+    historySha:
+      '485cc95e666d1578453f7c711053e44c8c1e3af872189c755c7aad0ebbeb4fa3',
+  },
+};
+export const ETF_DATASET = 'e7f5881700000001';
+const ETF_AS_OF = '2026-12-25';
+const ETF_PINS: Record<
+  VideoEtfCode,
+  { name: string; count: number; startDate: string; sourceSha: string; historySha: string }
+> = {
+  '588170': {
+    name: '科创半导体ETF',
+    count: 420,
+    startDate: '2025-04-08',
+    sourceSha:
+      'ddacd49ad19e6fe5e177981cefe2ef66ef7b9ce159b7b58060005a1145c5bbe3',
+    historySha:
+      '06d470387a02926ea2fde8bffd5bc95d3b6d2906f0f7e8c825d9ad1dcc06f2b6',
+  },
+};
+async function historyDigest(history: readonly VideoBar[]): Promise<string> {
+  const tuples = history.map((b) => [
     b.date,
     b.open,
     b.high,
@@ -519,18 +733,16 @@ export async function verifyAutoHistory(
     'SHA-256',
     new TextEncoder().encode(JSON.stringify(tuples)),
   );
-  const hash = Array.from(new Uint8Array(digest), (b) =>
+  return Array.from(new Uint8Array(digest), (b) =>
     b.toString(16).padStart(2, '0'),
   ).join('');
-  const pin = AUTO_PINS[code];
-  if (
-    seed.sourceSha !== pin.sourceSha ||
-    hash !== pin.historySha ||
-    seed.history.length !== 500 ||
-    seed.history[0].date !== '2024-10-17' ||
-    latest.asOf < seed.asOf
-  )
-    throw Error('自动平台种子来源或历史指纹不符，待核。');
+}
+function stitchVerifiedHistory(
+  seed: Frame,
+  latest: Frame,
+  errorPrefix: string,
+): readonly VideoBar[] {
+  if (latest.asOf < seed.asOf) throw Error(`${errorPrefix}最新数据早于种子日，待核。`);
   const first = latest.history[0].date;
   const oldOverlap = seed.history.filter((b) => b.date >= first);
   const newOverlap = latest.history.filter((b) => b.date <= seed.asOf);
@@ -539,7 +751,7 @@ export async function verifyAutoHistory(
     oldOverlap.length !== newOverlap.length ||
     oldOverlap.at(-1)?.date !== seed.asOf
   )
-    throw Error('自动平台种子与最新数据无法连续衔接，待核。');
+    throw Error(`${errorPrefix}种子与最新数据无法连续衔接，待核。`);
   for (let i = 0; i < oldOverlap.length; i++) {
     const a = oldOverlap[i],
       b = newOverlap[i];
@@ -550,9 +762,146 @@ export async function verifyAutoHistory(
       Number(a.low) !== Number(b.low) ||
       Number(a.close) !== Number(b.close)
     )
-      throw Error('自动平台重叠历史缺日或修订，待核。');
+      throw Error(`${errorPrefix}重叠历史缺日或修订，待核。`);
   }
   return [...seed.history, ...latest.history.filter((b) => b.date > seed.asOf)];
+}
+export async function verifyAutoHistory(
+  code: VideoCode,
+  seedInput: unknown,
+  latestInput: unknown,
+  manifest: VideoManifest,
+): Promise<readonly VideoBar[]> {
+  const seed = parseVideoFrame(seedInput, code, {
+    dataset: AUTO_DATASET,
+    sourceDataset: AUTO_DATASET,
+    asOf: AUTO_AS_OF,
+  });
+  const latest = parseVideoFrame(latestInput, code, manifest);
+  const hash = await historyDigest(seed.history);
+  const pin = AUTO_PINS[code];
+  if (
+    seed.sourceSha !== pin.sourceSha ||
+    hash !== pin.historySha ||
+    seed.history.length !== 500 ||
+    seed.history[0].date !== AUTO_START_DATE
+  )
+    throw Error('自动平台种子来源或历史指纹不符，待核。');
+  return stitchVerifiedHistory(seed, latest, '自动平台');
+}
+export async function verifyIndexStock({
+  code,
+  frozenInput,
+  latestInput,
+  manifest,
+}: {
+  code: VideoIndexCode;
+  frozenInput: unknown;
+  latestInput: unknown;
+  manifest: VideoManifest;
+}): Promise<VerifiedVideoStock> {
+  const pin = FROZEN_INDEX_PINS[code];
+  const frozen = parseIndexFrame(frozenInput, code, {
+    dataset: FROZEN_DATASET,
+    sourceDataset: FROZEN_INDEX_SOURCE,
+    asOf: '2026-11-04',
+  });
+  const hash = await historyDigest(frozen.history);
+  if (
+    frozen.sourceSha !== pin.sourceSha ||
+    hash !== pin.historySha ||
+    frozen.history.length !== 120
+  )
+    throw Error('冻结指数来源或历史指纹不匹配，待核。');
+  const latest = parseIndexFrame(latestInput, code, manifest);
+  const stitched = stitchVerifiedHistory(frozen, latest, '指数日线');
+  for (const scenario of scenariosForSymbol(code)) {
+    const h = frozen.history.find((b) => b.date === scenario.high.date);
+    const l = frozen.history.find((b) => b.date === scenario.low.date);
+    if (!h || !l || Number(h.high) <= Number(l.low))
+      throw Error('指数固定端点缺失或高低关系无效，待核。');
+  }
+  return {
+    code,
+    name: pin.name,
+    symbolKind: 'index',
+    provider: 'BAOSTOCK_INDEX',
+    asOf: latest.asOf,
+    dataset: latest.dataset,
+    sourceDataset: latest.sourceDataset,
+    frozen,
+    history: stitched,
+    autoHistory: {
+      kind: 'ready',
+      history: stitched,
+      historyStartDate: stitched[0].date,
+    },
+  };
+}
+export async function verifyEtfStock(
+  code: VideoEtfCode,
+  input: unknown,
+): Promise<VerifiedVideoStock> {
+  const pin = ETF_PINS[code];
+  const frame = parseVideoFrame(input, code, {
+    dataset: ETF_DATASET,
+    sourceDataset: ETF_DATASET,
+    asOf: ETF_AS_OF,
+  });
+  const hash = await historyDigest(frame.history);
+  if (
+    frame.sourceSha !== pin.sourceSha ||
+    hash !== pin.historySha ||
+    frame.history.length !== pin.count ||
+    frame.history[0].date !== pin.startDate
+  )
+    throw Error('ETF 来源或历史指纹不匹配，待核。');
+  return {
+    code,
+    name: pin.name,
+    symbolKind: 'etf',
+    provider: 'THS_UNADJUSTED',
+    asOf: frame.asOf,
+    dataset: frame.dataset,
+    sourceDataset: frame.sourceDataset,
+    frozen: null,
+    history: frame.history,
+    autoHistory: {
+      kind: 'ready',
+      history: frame.history,
+      historyStartDate: frame.history[0].date,
+    },
+  };
+}
+export function verifyExtendedStock({
+  code,
+  name,
+  latestInput,
+  manifest,
+}: {
+  code: string;
+  name?: string;
+  latestInput: unknown;
+  manifest: VideoManifest;
+}): VerifiedVideoStock {
+  if (!/^\d{6}$/.test(code)) throw Error('股票代码格式无效，请输入 6 位 A 股代码。');
+  const latest = parseVideoFrame(latestInput, code, manifest);
+  return {
+    code,
+    name: name || resolveSymbolName(code),
+    symbolKind: 'stock',
+    provider: 'THS_UNADJUSTED',
+    asOf: latest.asOf,
+    dataset: latest.dataset,
+    sourceDataset: latest.sourceDataset,
+    frozen: null,
+    history: latest.history,
+    autoHistory: {
+      kind: 'ready',
+      history: latest.history,
+      historyStartDate: latest.history[0].date,
+    },
+  };
 }
 export function reconcileVideoRefresh(
   previous: VerifiedVideoStock | null,
@@ -595,27 +944,58 @@ export function reconcileVideoRefresh(
     };
   return { kind: 'ready', stock: incoming };
 }
-export async function loadVideoSpace(
-  code: VideoCode,
-  { signal }: { signal: AbortSignal },
-): Promise<VerifiedVideoStock> {
+function readAuthedJson(path: string, signal: AbortSignal): Promise<unknown> {
   const base = (process.env.NEXT_PUBLIC_DATA_BASE || '').replace(/\/$/, '');
-  const read = (path: string) =>
-    authRead(base + path, { signal, cache: 'no-store' }, async (response) => {
-      if (!response.ok)
-        throw Error(
-          response.status === 401
-            ? '登录已失效，请重新登录。'
-            : response.status === 404
-              ? '必要行情端点不存在，待核。'
-              : `行情读取失败（HTTP ${response.status}），待核。`,
-        );
-      const input: unknown = await response.json();
-      return input;
-    });
+  return authRead(base + path, { signal, cache: 'no-store' }, async (response) => {
+    if (!response.ok)
+      throw Error(
+        response.status === 401
+          ? '登录已失效，请重新登录。'
+          : response.status === 404
+            ? '必要行情端点不存在，待核。'
+            : `行情读取失败（HTTP ${response.status}），待核。`,
+      );
+    const input: unknown = await response.json();
+    return input;
+  });
+}
+export async function loadStockCatalog({
+  signal,
+}: {
+  signal: AbortSignal;
+}): Promise<readonly StockCatalogItem[]> {
+  return parseStockCatalog(await readAuthedJson('/data/stocks.json', signal));
+}
+export async function loadVideoSpace(
+  code: string,
+  { signal, name }: { signal: AbortSignal; name?: string },
+): Promise<VerifiedVideoStock> {
+  const read = (path: string) => readAuthedJson(path, signal);
+  if (isIndexCode(code)) {
+    const manifest = parseGoldenManifest(
+      await read(`${PREFIX}manifest.json`),
+    );
+    const [frozenInput, latestInput] = await Promise.all([
+      read(`${PREFIX}${FROZEN_DATASET}/${code}.json`),
+      manifest.dataset === FROZEN_DATASET
+        ? read(`${PREFIX}${FROZEN_DATASET}/${code}.json`)
+        : read(`${PREFIX}${manifest.dataset}/${code}.json`),
+    ]);
+    return verifyIndexStock({ code, frozenInput, latestInput, manifest });
+  }
+  if (isEtfCode(code)) {
+    const etfInput = await read(`${PREFIX}${ETF_DATASET}/${code}.json`);
+    return verifyEtfStock(code, etfInput);
+  }
   const manifest = parseVideoManifest(
     await read('/data/chips/daily/manifest.json'),
   );
+  if (!isPilotCode(code)) {
+    const latestInput = await read(
+      `/data/chips/daily/${manifest.dataset}/${code}.json`,
+    );
+    return verifyExtendedStock({ code, name, latestInput, manifest });
+  }
   const [frozenInput, latestInput] = await Promise.all([
     read(`${PREFIX}${FROZEN_DATASET}/${code}.json`),
     read(`/data/chips/daily/${manifest.dataset}/${code}.json`),
@@ -630,7 +1010,7 @@ export async function loadVideoSpace(
     const seedInput =
       manifest.dataset === AUTO_DATASET
         ? latestInput
-        : await read(`/data/chips/daily/${AUTO_DATASET}/${code}.json`);
+        : await read(`${PREFIX}${AUTO_DATASET}/${code}.json`);
     const history = await verifyAutoHistory(
       code,
       seedInput,
@@ -718,10 +1098,11 @@ export function observeVideoDay(
   selectedDate: string,
   selection: ReferenceSelection,
 ): VideoObservation {
-  const scenario = videoScenarios.find(
-    (s) => s.code === stock.code && s.id === scenarioId,
+  const scenario = scenariosForSymbol(stock.code).find(
+    (s) => s.id === scenarioId,
   );
   if (!scenario) return { kind: 'pending', reason: '场景未登记，待核。' };
+  if (!stock.frozen) return { kind: 'pending', reason: '该标的未设固定冻结基线。' };
   const h = stock.frozen.history.find((b) => b.date === scenario.high.date),
     l = stock.frozen.history.find((b) => b.date === scenario.low.date);
   if (!h || !l) return { kind: 'pending', reason: '冻结端点缺失，待核。' };
@@ -919,9 +1300,10 @@ export function observeVideoLayers(
         id: v.id,
         label: `结构波段 · H ${v.H.date} / L ${v.L.date}`,
       })),
-    ...videoScenarios
-      .filter((v) => v.code === stock.code)
-      .map((v) => ({ id: v.id, label: `固定 · ${v.label}` })),
+    ...scenariosForSymbol(stock.code).map((v) => ({
+      id: v.id,
+      label: `固定 · ${v.label}`,
+    })),
   ];
   const parentId =
     'kind' in layer
@@ -989,7 +1371,7 @@ export function observeVideoLayers(
       );
     } else if (
       id &&
-      videoScenarios.some((v) => v.id === id && v.code === stock.code)
+      scenariosForSymbol(stock.code).some((v) => v.id === id)
     ) {
       parent = observeVideoDay(stock, id, date, selection);
     }

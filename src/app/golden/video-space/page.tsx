@@ -6,21 +6,26 @@ import { SiteLink } from '@/components/site-router';
 import { WorkbenchPageBar } from '@/components/workbench';
 import { VideoSpaceChart } from '@/components/video-space-chart';
 import {
+  AUTO_DATASET,
+  ETF_DATASET,
   FROZEN_DATASET,
   VIDEO_RULE_VERSION,
+  loadStockCatalog,
   loadVideoSpace,
   reconcileVideoRefresh,
   observeVideoDay,
   observeAutomaticVideoDay,
   observeVideoLayers,
   boundaryAt,
-  videoScenarios,
+  scenariosForSymbol,
+  resolveSymbolName,
+  videoExtendedSymbols,
   videoStocks,
   type LineObservation,
   type PriceRelation,
   type ReferenceSelection,
+  type StockCatalogItem,
   type VerifiedVideoStock,
-  type VideoCode,
   type VideoObservation,
   type LayerSelection,
   type LayerResult,
@@ -345,7 +350,11 @@ function Observation({
       <div className="vs-chart-control">
         <span>相关空间 · 同一原尺 · LOG</span>
         <button onClick={onExpand} aria-pressed={expanded}>
-          {expanded ? '聚焦相关空间' : '展开120根与0至6标尺'}
+          {expanded
+            ? '聚焦相关空间'
+            : o.location.upper.k < 0
+              ? '展开120根与多格标尺'
+              : '展开120根与0至6标尺'}
         </button>
       </div>
       <VideoSpaceChart
@@ -504,8 +513,8 @@ function Observation({
         )}
         <p>
           {o.source.kind === 'FIXED'
-            ? '候选为视频波段人工固定，原作者当时锁线时间未知。历史日为描述性回看。'
-            : '当前快照历史模拟，自动平台和精确半格是工程补充，原作者公式未知，推广尚未开放。'}
+            ? '候选为视频／复现波段人工固定，原作者当时锁线时间未知。历史日为描述性回看。'
+            : '当前快照历史模拟，自动平台、结构波段和精确半格是工程补充，原作者完整公式未知，仅作空间观察对照。'}
         </p>
       </section>
     </>
@@ -519,6 +528,7 @@ function Comparison({
   automatic,
   scenarioId,
   layer,
+  hasFixed,
 }: {
   layer: LayerSelection | null;
   stock: VerifiedVideoStock;
@@ -527,6 +537,7 @@ function Comparison({
   fixed: VideoObservation | null;
   automatic: VideoObservation | null;
   scenarioId: string;
+  hasFixed: boolean;
 }) {
   const recent = stock.history
     .filter((b) => b.date <= date)
@@ -550,9 +561,9 @@ function Comparison({
     layer && !('kind' in layer) && selected?.parent.kind === 'ready'
       ? { ...layer, parentId: identity(selected.parent) }
       : layer;
-  if (fixed?.kind !== 'ready' || automatic?.kind !== 'ready') {
+  if (!hasFixed || fixed?.kind !== 'ready' || automatic?.kind !== 'ready') {
     const entries: { label: string; value: VideoObservation | null }[] = [
-      { label: '固定', value: fixed },
+      ...(hasFixed ? [{ label: '固定', value: fixed }] : []),
       { label: '自动（V1）', value: automatic },
       ...(isRule
         ? [{ label: '规则观察尺', value: selected?.observation ?? null }]
@@ -589,10 +600,12 @@ function Comparison({
       );
     return (
       <section className="vs-ruler">
-        <h3>固定与自动对照</h3>
+        <h3>{hasFixed ? '固定与自动对照' : '自动与规则对照'}</h3>
         <p>
-          固定：{fixed?.kind === 'pending' ? fixed.reason : '可用'}；自动：
-          {automatic?.kind === 'pending' ? automatic.reason : '可用'}。
+          {hasFixed
+            ? `固定：${fixed?.kind === 'pending' ? fixed.reason : '可用'}；`
+            : ''}
+          自动：{automatic?.kind === 'pending' ? automatic.reason : '可用'}。
         </p>
         <div className="vs-table-wrap vs-endpoint-comparison">
           <table>
@@ -689,9 +702,8 @@ function Comparison({
       seen.add(identity(value));
     }
   }
-  const matching = videoScenarios.some(
+  const matching = scenariosForSymbol(stock.code).some(
     (s) =>
-      s.code === stock.code &&
       a.source.endpoints.kind === 'REAL' &&
       s.high.date === a.source.endpoints.high.date &&
       s.low.date === a.source.endpoints.low.date,
@@ -959,7 +971,8 @@ function RuleEvidence({ layers }: { layers: LayerResult }) {
     >
       <h3>规则选尺 · 保留原大格</h3>
       <p>
-        以已确认平台作背景，A/B共同波段作包络参考；背景不变时维持主尺，只允许共同波段向外扩展。包络是价格参照，不表示时间父子关系。本页默认使用三股试验规则，可切回固定候选或手动分层，其他股票尚未推广。
+        以已确认平台作背景，A/B共同波段作包络参考；背景不变时维持主尺，只允许共同波段向外扩展。包络是价格参照，不表示时间父子关系。上涨突破原高点时自动沿用负
+        k 向上延展，可随时切回自动平台、手动分层或固定基线（如有）对照。
       </p>
       {state.kind === 'pending' ? (
         <p>{state.reason}</p>
@@ -1051,12 +1064,16 @@ function RuleEvidence({ layers }: { layers: LayerResult }) {
   );
 }
 export default function VideoSpacePage() {
-  const [code, setCode] = useState<VideoCode>('300502'),
+  const [code, setCode] = useState<string>('300502'),
     [scenarioId, setScenarioId] = useState('XY_SUPP_PRIMARY'),
     [selectedDate, setDate] = useState('');
-  const [loads, setLoads] = useState<Partial<Record<VideoCode, LoadState>>>({
+  const [loads, setLoads] = useState<Partial<Record<string, LoadState>>>({
       '300502': { kind: 'loading', previous: null },
     }),
+    [catalog, setCatalog] = useState<readonly StockCatalogItem[]>([]),
+    [catalogReady, setCatalogReady] = useState(false),
+    [searchInput, setSearchInput] = useState(''),
+    [searchError, setSearchError] = useState(''),
     [revision, setRevision] = useState(0),
     [mode, setMode] = useState<ReferenceSelection['kind']>(
       'AUTO_PREVIOUS_CLOSE',
@@ -1068,6 +1085,20 @@ export default function VideoSpacePage() {
     ),
     [parentId, setParentId] = useState('CURRENT_ROOT'),
     [scale, setScale] = useState<'PARENT' | 'HALF'>('PARENT');
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadStockCatalog({ signal: controller.signal })
+      .then((items) => {
+        if (!controller.signal.aborted) {
+          setCatalog(items);
+          setCatalogReady(true);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setCatalogReady(false);
+      });
+    return () => controller.abort();
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     void loadVideoSpace(code, { signal: controller.signal })
@@ -1095,35 +1126,46 @@ export default function VideoSpacePage() {
   const state = loads[code],
     stock = saved(state),
     date = selectedDate || stock?.asOf || '';
+  const symbolScenarios = scenariosForSymbol(code);
+  const hasFixed = symbolScenarios.length > 0;
+  const effectiveRulerMode =
+    rulerMode === 'fixed' && !hasFixed ? 'rule' : rulerMode;
   const selection: ReferenceSelection =
     mode === 'AUTO_PREVIOUS_CLOSE'
       ? { kind: mode }
       : { kind: mode, k: fixedK.trim() ? Number(fixedK) : NaN };
-  const fixedObservation = stock
-    ? observeVideoDay(stock, scenarioId, date, selection)
-    : null;
+  const fixedObservation =
+    stock && hasFixed
+      ? observeVideoDay(stock, scenarioId, date, selection)
+      : null;
   const autoObservation = stock
     ? observeAutomaticVideoDay(stock, date, selection)
     : null;
   const layerChoice: LayerSelection =
-    rulerMode === 'rule' ? { kind: 'RULE' } : { parentId, scale };
+    effectiveRulerMode === 'rule' ? { kind: 'RULE' } : { parentId, scale };
   const layers = stock
     ? observeVideoLayers(stock, date, selection, layerChoice)
     : null;
-  const layered = rulerMode === 'layers' || rulerMode === 'rule';
+  const layered =
+    effectiveRulerMode === 'layers' || effectiveRulerMode === 'rule';
   const viewStock =
-    stock && rulerMode === 'rule' && stock.autoHistory?.kind === 'ready'
+    stock &&
+    (effectiveRulerMode === 'rule' ||
+      effectiveRulerMode === 'auto' ||
+      effectiveRulerMode === 'layers') &&
+    stock.autoHistory?.kind === 'ready'
       ? { ...stock, history: stock.autoHistory.history }
       : stock;
   const replayDates = viewStock?.history ?? [];
   const replayIndex = replayDates.findIndex((b) => b.date === date);
   const observation =
-    rulerMode === 'fixed'
+    effectiveRulerMode === 'fixed'
       ? fixedObservation
-      : rulerMode === 'auto'
+      : effectiveRulerMode === 'auto'
         ? autoObservation
         : layers?.observation;
-  const other = rulerMode === 'fixed' ? autoObservation : fixedObservation;
+  const other =
+    effectiveRulerMode === 'fixed' ? autoObservation : fixedObservation;
   const overlays: {
     id: string;
     label: string;
@@ -1168,10 +1210,10 @@ export default function VideoSpacePage() {
       overlays.push({
         id: 'fixed',
         style: 'fixed',
-        label: '固定视频对照尺',
+        label: '固定基线对照尺',
         observation: fixedObservation,
       });
-    if (rulerMode === 'rule')
+    if (effectiveRulerMode === 'rule')
       for (const item of layers?.retained ?? []) {
         if (item.observation.kind === 'ready')
           overlays.push({
@@ -1185,29 +1227,102 @@ export default function VideoSpacePage() {
     overlays.push({
       id: 'comparison',
       style: 'comparison',
-      label: rulerMode === 'fixed' ? '自动对照尺' : '固定对照尺',
+      label: effectiveRulerMode === 'fixed' ? '自动对照尺' : '固定对照尺',
       observation: other,
     });
-  const scenario = videoScenarios.find((s) => s.id === scenarioId),
-    name = videoStocks.find((s) => s.code === code)?.name;
-  function beginLoading(next: VideoCode) {
+  const scenario = symbolScenarios.find((s) => s.id === scenarioId),
+    name = resolveSymbolName(code, catalog);
+  const indexSymbols = videoExtendedSymbols.filter((s) => s.group === 'index');
+  const requestedSymbols = videoExtendedSymbols.filter(
+    (s) => s.group === 'requested',
+  );
+  const risingSymbols = videoExtendedSymbols.filter(
+    (s) => s.group === 'rising',
+  );
+  const normalizedQuery = searchInput.trim().toLowerCase();
+  const searchMatches: StockCatalogItem[] = (() => {
+    if (!normalizedQuery) return [];
+    const presets: StockCatalogItem[] = [
+      ...videoStocks.map((s) => ({ code: s.code, name: s.name })),
+      ...videoExtendedSymbols.map((s) => ({ code: s.code, name: s.name })),
+    ];
+    const seen = new Set<string>();
+    const hits: StockCatalogItem[] = [];
+    for (const item of [...presets, ...catalog]) {
+      if (seen.has(item.code)) continue;
+      if (
+        item.code.toLowerCase().includes(normalizedQuery) ||
+        item.name.toLowerCase().includes(normalizedQuery)
+      ) {
+        seen.add(item.code);
+        hits.push(item);
+        if (hits.length >= 6) break;
+      }
+    }
+    return hits;
+  })();
+  function beginLoading(next: string) {
     setLoads((old) => ({
       ...old,
       [next]: { kind: 'loading', previous: saved(old[next]) },
     }));
   }
-  function changeStock(next: VideoCode) {
+  function changeStock(next: string) {
+    setSearchError('');
     if (next === code) return;
+    const nextScenarios = scenariosForSymbol(next);
     beginLoading(next);
     setCode(next);
     setScenarioId(
-      videoScenarios.find((s) => s.code === next && s.primary)?.id ?? '',
+      nextScenarios.find((s) => s.primary)?.id ?? nextScenarios[0]?.id ?? '',
     );
+    if (!nextScenarios.length && rulerMode === 'fixed') setRulerMode('rule');
     setDate('');
     setParentId('CURRENT_ROOT');
     setScale('PARENT');
     setExpanded(false);
   }
+  function submitSearch(e: { preventDefault(): void }) {
+    e.preventDefault();
+    const q = searchInput.trim();
+    if (!q) return;
+    const lower = q.toLowerCase();
+    const exactPreset = [
+      ...videoStocks.map((s) => ({ code: s.code, name: s.name })),
+      ...videoExtendedSymbols.map((s) => ({ code: s.code, name: s.name })),
+    ].find(
+      (s) => s.code.toLowerCase() === lower || s.name.toLowerCase() === lower,
+    );
+    if (exactPreset) {
+      changeStock(exactPreset.code);
+      setSearchInput('');
+      return;
+    }
+    const exactCatalog = catalog.find(
+      (s) => s.code === q || s.name.toLowerCase() === lower,
+    );
+    if (exactCatalog) {
+      changeStock(exactCatalog.code);
+      setSearchInput('');
+      return;
+    }
+    if (searchMatches.length > 0) {
+      changeStock(searchMatches[0].code);
+      setSearchInput('');
+      return;
+    }
+    if (!catalogReady && /^\d{6}$/.test(q)) {
+      changeStock(q);
+      setSearchInput('');
+      return;
+    }
+    setSearchError(
+      '未在已发布清单中找到该代码或简称（支持全部沪深京 A 股、sh000001/sz399006 及 588170）。',
+    );
+  }
+  const isCustomStock =
+    !videoStocks.some((s) => s.code === code) &&
+    !videoExtendedSymbols.some((s) => s.code === code);
   return (
     <div className="chip-site video-space">
       <SiteHeader active="golden" />
@@ -1215,30 +1330,120 @@ export default function VideoSpacePage() {
         title="视频空间观察"
         date={stock?.asOf}
         dateLabel="实际数据日"
-        modeLabel="三股试点 · 非实时"
+        modeLabel="规则回放 · 指数/ETF/全A股 · 非实时"
       >
         <SiteLink href="/golden/daily">每日画线</SiteLink>
         <SiteLink href="/golden">人工核对</SiteLink>
       </WorkbenchPageBar>
       <div className="vs-layout">
         <aside className="vs-sidebar">
-          <h2>三股试点</h2>
-          <p>主尺与细尺按已确认结构选择，保留原大格对照。</p>
-          <nav aria-label="选择股票">
-            {videoStocks.map((s) => (
-              <button
-                key={s.code}
-                onClick={() => changeStock(s.code)}
-                aria-pressed={code === s.code}
-              >
-                <strong>{s.name}</strong>
-                <span>{s.code}</span>
-              </button>
-            ))}
-          </nav>
-          <p>保留11个固定视频候选，可切换核对端点差异。</p>
+          <div className="vs-sidebar-group">
+            <h2>任意 A 股查询</h2>
+            <form className="vs-search-form" onSubmit={submitSearch}>
+              <input
+                type="search"
+                aria-label="输入代码或简称查询"
+                placeholder="代码或简称，如 300366"
+                value={searchInput}
+                onChange={(e) => {
+                  setSearchInput(e.target.value);
+                  if (searchError) setSearchError('');
+                }}
+              />
+              <button type="submit">查看</button>
+            </form>
+            {searchError && (
+              <p className="vs-search-error" role="alert">
+                {searchError}
+              </p>
+            )}
+            {searchMatches.length > 0 && (
+              <ul className="vs-search-hits" aria-label="匹配标的">
+                {searchMatches.map((item) => (
+                  <li key={item.code}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        changeStock(item.code);
+                        setSearchInput('');
+                      }}
+                    >
+                      <strong>{item.name}</strong>
+                      <span>{item.code}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {isCustomStock && (
+              <p className="vs-active-custom">
+                当前自选：{name}（{code}）
+              </p>
+            )}
+          </div>
+          <div className="vs-sidebar-group">
+            <h2>三股原片对照</h2>
+            <nav aria-label="选择三股原片对照">
+              {videoStocks.map((s) => (
+                <button
+                  key={s.code}
+                  onClick={() => changeStock(s.code)}
+                  aria-pressed={code === s.code}
+                >
+                  <strong>{s.name}</strong>
+                  <span>{s.code}</span>
+                </button>
+              ))}
+            </nav>
+          </div>
+          <div className="vs-sidebar-group">
+            <h2>指数与 ETF</h2>
+            <nav aria-label="选择指数与ETF">
+              {indexSymbols.map((s) => (
+                <button
+                  key={s.code}
+                  onClick={() => changeStock(s.code)}
+                  aria-pressed={code === s.code}
+                >
+                  <strong>{s.name}</strong>
+                  <span>{s.code}</span>
+                </button>
+              ))}
+            </nav>
+          </div>
+          <div className="vs-sidebar-group">
+            <h2>点名强势股</h2>
+            <nav aria-label="选择点名强势股">
+              {requestedSymbols.map((s) => (
+                <button
+                  key={s.code}
+                  onClick={() => changeStock(s.code)}
+                  aria-pressed={code === s.code}
+                >
+                  <strong>{s.name}</strong>
+                  <span>{s.code}</span>
+                </button>
+              ))}
+            </nav>
+          </div>
+          <div className="vs-sidebar-group">
+            <h2>近期大涨样本</h2>
+            <nav aria-label="选择近期大涨样本">
+              {risingSymbols.map((s) => (
+                <button
+                  key={s.code}
+                  onClick={() => changeStock(s.code)}
+                  aria-pressed={code === s.code}
+                >
+                  <strong>{s.name}</strong>
+                  <span>{s.code}</span>
+                </button>
+              ))}
+            </nav>
+          </div>
           <p>
-            本页默认使用三股试验规则，取点和切换理由可查，尚未推广到其他股票。
+            三股原片保留 11 组人工固定候选；创业板指附 11/21 复现基线；其余指数、ETF 与全部
+            A 股统一运行同一套 LOG 空间与规则选尺引擎。
           </p>
         </aside>
         <main className="vs-main">
@@ -1248,14 +1453,15 @@ export default function VideoSpacePage() {
                 {name} <small>{code}</small>
               </h2>
               <p>
-                {rulerMode === 'rule'
+                {effectiveRulerMode === 'rule'
                   ? '规则选尺（回放试验）'
-                  : rulerMode === 'layers'
+                  : effectiveRulerMode === 'layers'
                     ? '分层观察（试验）'
-                    : rulerMode === 'auto'
+                    : effectiveRulerMode === 'auto'
                       ? '自动平台空间（试验）'
-                      : '固定视频空间'}{' '}
-                · 不复权 · LOG
+                      : '固定基线空间'}{' '}
+                · {stock?.provider === 'BAOSTOCK_INDEX' ? '指数点位' : '不复权'}{' '}
+                · LOG
               </p>
             </div>
             <button
@@ -1273,7 +1479,7 @@ export default function VideoSpacePage() {
               原尺模式
               <select
                 aria-label="原尺模式"
-                value={rulerMode}
+                value={effectiveRulerMode}
                 onChange={(e) =>
                   setRulerMode(
                     e.target.value === 'rule'
@@ -1286,13 +1492,13 @@ export default function VideoSpacePage() {
                   )
                 }
               >
-                <option value="fixed">固定候选</option>
+                {hasFixed && <option value="fixed">固定候选</option>}
                 <option value="auto">自动平台（试验）</option>
                 <option value="layers">分层观察（试验）</option>
                 <option value="rule">规则选尺（回放试验）</option>
               </select>
             </label>
-            {rulerMode === 'layers' && (
+            {effectiveRulerMode === 'layers' && (
               <>
                 <label>
                   查看父尺
@@ -1335,22 +1541,22 @@ export default function VideoSpacePage() {
                 </label>
               </>
             )}
-            <label>
-              固定对照基线
-              <select
-                aria-label="场景"
-                value={scenarioId}
-                onChange={(e) => setScenarioId(e.target.value)}
-              >
-                {videoScenarios
-                  .filter((s) => s.code === code)
-                  .map((s) => (
+            {hasFixed && (
+              <label>
+                固定对照基线
+                <select
+                  aria-label="场景"
+                  value={scenarioId}
+                  onChange={(e) => setScenarioId(e.target.value)}
+                >
+                  {symbolScenarios.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.label}
                     </option>
                   ))}
-              </select>
-            </label>
+                </select>
+              </label>
+            )}
             <label>
               查看交易日
               <select
@@ -1402,7 +1608,7 @@ export default function VideoSpacePage() {
               </label>
             )}
           </div>
-          {rulerMode === 'rule' && (
+          {effectiveRulerMode === 'rule' && (
             <div className="vs-replay-controls" aria-label="逐日回放控制">
               <button
                 disabled={replayIndex <= 0}
@@ -1421,12 +1627,14 @@ export default function VideoSpacePage() {
               </button>
             </div>
           )}
-          {rulerMode === 'rule' && layers && <RuleEvidence layers={layers} />}
+          {effectiveRulerMode === 'rule' && layers && (
+            <RuleEvidence layers={layers} />
+          )}
           {state?.kind === 'loading' && (
             <output>
               {stock
                 ? `正在刷新；暂保留已核验数据日 ${stock.asOf}。`
-                : '正在读取行情并核验固定原尺…'}
+                : '正在读取并核验行情数据…'}
             </output>
           )}
           {state?.kind === 'error' && (
@@ -1434,7 +1642,7 @@ export default function VideoSpacePage() {
               {state.message}
               {stock
                 ? ` 刷新未成功，继续展示旧数据日 ${stock.asOf}。`
-                : ' 本股暂停判读，可切换其他股票。'}
+                : ' 本标的暂停判读，可切换其他标的。'}
             </p>
           )}
           {layered && layers && (
@@ -1485,7 +1693,7 @@ export default function VideoSpacePage() {
             <output className="vs-error">{observation.reason}</output>
           )}
           {viewStock &&
-            rulerMode === 'rule' &&
+            effectiveRulerMode === 'rule' &&
             observation?.kind === 'pending' &&
             (() => {
               const archived = layers?.retained.find(
@@ -1499,7 +1707,7 @@ export default function VideoSpacePage() {
               return (
                 <section aria-label="归档大格对照">
                   <h3>
-                    {archived ? '归档大格对照' : '固定视频原大格对照'} ·
+                    {archived ? '归档大格对照' : '固定基线原大格对照'} ·
                     当前自动主尺待核
                   </h3>
                   <VideoSpaceChart
@@ -1535,28 +1743,22 @@ export default function VideoSpacePage() {
               automatic={autoObservation}
               scenarioId={scenarioId}
               layer={layered ? layerChoice : null}
+              hasFixed={hasFixed}
             />
           )}
           <details className="vs-rules">
             <summary>选点、公式与数据口径</summary>
-            <p>{scenario?.reason}</p>
+            {scenario && <p>{scenario.reason}</p>}
             <p>
-              B(k)=H×(L/H)^k，B(0)=H、B(1)=L；半格为k+0.5的几何中点，仅作辅助细分。负k可用。整格编号为实现编号，未声称原作者全部黄金比例已确认。
+              B(k)=H×(L/H)^k，B(0)=H、B(1)=L；半格为k+0.5的几何中点，仅作辅助细分。负k可用于上涨突破高点后的向上延展。整格编号为实现编号，未声称原作者全部黄金比例已确认。
             </p>
             <p>
               默认共同参考只由前一根收盘选择。所选日开高低收及未来日线不会参与自动选线。±0.5%是工程观察带，不是作者参数或交易信号。
             </p>
             <p>
-              冻结原尺来自固定批次 {FROZEN_DATASET}
-              ，逐股核验来源与120根冻结历史。最新行情直接读取已发布的同批日线原帧，逐重叠日核验OHLC；口径冲突保留待核，不自动换尺。
-            </p>
-            <p>
-              自动 B 是工程候选，并非原作者公式。从{' '}
-              {stock?.autoHistory?.kind === 'ready'
-                ? stock.autoHistory.historyStartDate
-                : '2024-10-17'}{' '}
-              冷启动，之前的平台状态未知。固定种子与最新行情逐重叠日核验 OHLC
-              后衔接；本会话继续核对已接受的全部历史，新浏览器会话无法核对上次会话追加历史的修订，因此并非永久时点快照。
+              三股原片冻结基线来自固定批次 {FROZEN_DATASET}
+              ，自动历史从长期保留批次 {AUTO_DATASET}
+              （500 根，起自 2024-10-11）核验来源与历史指纹后与最新日线逐重叠日无缝衔接。指数（sh000001 / sz399006）由 {FROZEN_DATASET} 与每日更新的画线批次逐重叠日衔接；588170 科创半导体 ETF 读取核验快照 {ETF_DATASET}（420 根不复权日线，截至 2026-12-25）；其余任意 A 股直接读取当前已发布 500 根不复权日线冷启动运行同一套规则。
             </p>
             <p>
               自动平台使用前后各两根确认的严格转折，排除同日双转折；40
@@ -1568,8 +1770,11 @@ export default function VideoSpacePage() {
             </p>
             <p>
               实际数据日 {stock?.asOf ?? '待核'}；最新批次{' '}
-              {stock?.dataset ?? '待核'}；来源 THS_UNADJUSTED /
-              00_UNADJUSTED；规则 {VIDEO_RULE_VERSION}
+              {stock?.dataset ?? '待核'}；来源{' '}
+              {stock?.provider === 'BAOSTOCK_INDEX'
+                ? 'BAOSTOCK_INDEX / INDEX_NOT_ADJUSTED'
+                : 'THS_UNADJUSTED / 00_UNADJUSTED'}
+              ；规则 {VIDEO_RULE_VERSION}
               。未把客户端日期当行情日期。
             </p>
             <p>

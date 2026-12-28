@@ -46,11 +46,27 @@ export function VideoSpaceChart({
   const bars = stock.history
     .filter((b) => b.date <= observation.date)
     .slice(expanded ? -120 : -40);
+  const expandedRange = (() => {
+    const locLow = Math.floor(observation.location.upper.k);
+    const locHigh = Math.ceil(observation.location.lower.k);
+    let minK = Math.min(0, locLow);
+    let maxK = Math.max(6, locHigh);
+    if (maxK - minK > 10) {
+      minK = Math.min(0, locLow - 1);
+      maxK = Math.max(locHigh + 1, minK + 6);
+      if (maxK - minK > 10) {
+        minK = locLow - 3;
+        maxK = locLow + 7;
+      }
+    }
+    const steps = Math.round((maxK - minK) * 2) + 1;
+    return Array.from({ length: steps }, (_, i) => ({
+      k: minK + i / 2,
+      price: boundaryAt(observation.ruler, minK + i / 2),
+    }));
+  })();
   const guides: SpaceLine[] = expanded
-    ? Array.from({ length: 13 }, (_, i) => ({
-        k: i / 2,
-        price: boundaryAt(observation.ruler, i / 2),
-      }))
+    ? expandedRange
     : [...observation.spaceLines];
   if (!guides.some((g) => g.k === observation.reference.k))
     guides.push(observation.reference);
