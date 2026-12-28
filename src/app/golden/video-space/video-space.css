@@ -43,36 +43,97 @@
 }
 .vs-layout {
   display: grid;
-  grid-template-columns: 224px minmax(0, 1fr);
+  grid-template-columns: 248px minmax(0, 1fr);
 }
 .vs-sidebar {
   background: var(--ui-sidebar);
   border-right: 1px solid var(--ui-border);
-  padding: 24px 16px;
+  padding: 20px 14px;
   min-width: 0;
 }
+.vs-sidebar-group {
+  margin-bottom: 16px;
+}
 .vs-sidebar h2 {
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 600;
-  margin: 0;
+  color: var(--ui-muted);
+  margin: 0 0 8px;
 }
 .vs-sidebar p {
   font-size: 11px;
   color: var(--ui-muted);
-  margin: 10px 0 20px;
+  margin: 10px 0 14px;
 }
 .vs-sidebar nav {
   display: grid;
-  gap: 8px;
+  gap: 4px;
 }
 .vs-sidebar nav button {
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  gap: 6px;
   text-align: left;
   border-color: transparent;
   background: transparent;
   color: var(--ui-text);
-  padding: 12px 10px;
+  padding: 8px 10px;
+}
+.vs-search-form {
+  display: flex;
+  gap: 6px;
+}
+.vs-search-form input {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.vs-search-form button {
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.vs-search-error {
+  color: #855f23 !important;
+  margin: 6px 0 0 !important;
+}
+.vs-active-custom {
+  color: var(--ui-accent) !important;
+  font-weight: 500;
+  margin: 6px 0 0 !important;
+}
+.vs-search-hits {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-background);
+}
+.vs-search-hits li + li {
+  border-top: 1px solid var(--ui-border);
+}
+.vs-search-hits button {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border: 0;
+  border-radius: 0;
+  padding: 7px 9px;
+  text-align: left;
+  color: var(--ui-text);
+  font-size: 12px;
+}
+.vs-search-hits button:hover {
+  background: var(--ui-selected);
+}
+.vs-search-hits span {
+  font-size: 11px;
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
 }
 .vs-sidebar nav button[aria-pressed='true'] {
   background: var(--ui-selected);
@@ -236,7 +297,80 @@
 .vs-chart svg {
   display: block;
   width: 100%;
-  height: 340px;
+  height: 430px;
+}
+.vs-chart-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+.vs-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+.vs-check input {
+  width: auto;
+  padding: 0;
+  margin: 0;
+}
+.vs-rising-note {
+  display: block;
+  margin: 10px 0 14px;
+  padding: 10px 14px;
+  background: #edf7f5;
+  border: 1px solid #b6ddd6;
+  border-left: 3px solid #1f7a6e;
+  color: #164e47;
+  font-size: 12px;
+}
+.vs-signal-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+.vs-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-sidebar);
+  color: var(--ui-text);
+  font-variant-numeric: tabular-nums;
+}
+.vs-pill-accent {
+  background: #eaf2fd;
+  border-color: #bfd6f6;
+  color: #1f56a0;
+}
+.vs-pill-good {
+  background: #ebf7f2;
+  border-color: #b7e2cf;
+  color: #166549;
+}
+.vs-pill-warn {
+  background: #fff7e6;
+  border-color: #ebd39a;
+  color: #855814;
+}
+.vs-pill-surge {
+  background: #f5ecff;
+  border-color: #d7b8f8;
+  color: #6b21a8;
+}
+.vs-pill-muted {
+  color: var(--ui-muted);
+}
+.vs-pill-neutral {
+  background: var(--ui-background);
 }
 .vs-chart figcaption,
 .vs-chart p {
@@ -324,13 +458,16 @@
   .vs-sidebar h2 {
     font-size: 12px;
   }
-  .vs-sidebar p {
+  .vs-sidebar p:not(.vs-search-error):not(.vs-active-custom) {
     display: none;
+  }
+  .vs-sidebar-group {
+    margin-bottom: 10px;
   }
   .vs-sidebar nav {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 5px;
-    margin-top: 8px;
+    margin-top: 6px;
   }
   .vs-sidebar nav button {
     display: grid;

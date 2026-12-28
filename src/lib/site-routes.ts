@@ -8,6 +8,7 @@ export const sitePaths = [
   '/golden',
   '/golden/daily',
   '/golden/video-space',
+  '/sectors',
   '/triangles',
   '/cycle-bottom',
 ] as const;
