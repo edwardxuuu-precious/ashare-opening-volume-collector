@@ -1,8 +1,11 @@
 import _bootstrap
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from backend.detail_bundles import bundle_name
 from backend.golden_projection import daily
 from test_trend_volume_daily import FakeStore, AS_OF
 
@@ -70,8 +73,80 @@ class ProjectionDailyTests(unittest.TestCase):
         self.assertEqual(repeat['new_market_source_requests'], 0)
         self.assertEqual(store.values[daily.PREFIX + 'status.json']['dataset_id'], result['dataset_id'])
         latest_index = store.writes.index(daily.PREFIX + 'manifest.json')
-        self.assertTrue(all(store.writes.index(daily.PREFIX + result['dataset_id'] + '/' + row['code'] + '.json') < latest_index for row in screen['rows']))
+        prefix = daily.PREFIX + result['dataset_id'] + '/'
+        for row in screen['rows']:
+            self.assertLess(store.writes.index(prefix + bundle_name(row['code'])), latest_index)
+            self.assertEqual(store.detail(daily.PREFIX, result['dataset_id'], row['code'])['row'], row)
+            self.assertNotIn(prefix + row['code'] + '.json', store.values)
         self.assertGreater(len(store.writes), writes)
+
+    def test_verified_local_chip_handoff_preserves_each_input_digest(self):
+        store = FakeStore(('selected', 'watching'))
+        with TemporaryDirectory() as folder:
+            store.handoff(Path(folder))
+            with patch.object(store, 'get', wraps=store.get) as reads:
+                result = self.run_daily(store, local_chips_dir=Path(folder))
+        self.assertEqual(result['outcome'], 'COMMITTED')
+        self.assertFalse(any(call.args[0].startswith(daily.SOURCE_PREFIX)
+                             and call.kwargs.get('source') for call in reads.call_args_list))
+        for audit in result['input_and_result_identities'][:2]:
+            self.assertEqual(audit['source_sha256'], daily.digest(daily.encoded(store.values[audit['source_key']])))
+
+    def with_previous(self, legacy=False):
+        prior = FakeStore(('selected', 'watching'))
+        for value in prior.values.values():
+            value['as_of'] = '2026-10-27'
+            if 'history' in value:
+                value['history'].pop()
+        with patch.object(daily, 'now', return_value='2026-10-27T08:00:00+00:00'):
+            published = daily.run(prior, as_of='2026-10-27', max_seconds=120, workers=2, progress=None,
+                                  index_source_factory=UnavailableIndexSource)
+        store = FakeStore(('selected', 'watching'))
+        current = prior.values[daily.PREFIX + 'manifest.json']
+        prefix = daily.PREFIX + published['dataset_id'] + '/'
+        if legacy:
+            current['execution_identity']['files'].pop('detail_bundles.py')
+            for audit in published['input_and_result_identities']:
+                code = audit['code']
+                store.seed(prefix + code + '.json', prior.detail(daily.PREFIX, published['dataset_id'], code))
+        else:
+            for key, value in prior.values.items():
+                if key.startswith(prefix + 'bundle-'):
+                    store.seed(key, value)
+        store.seed(daily.PREFIX + 'manifest.json', current)
+        return store, prefix, published
+
+    def test_previous_projection_reads_each_shard_once_or_legacy_per_stock_with_same_hashes(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                store, prefix, previous = self.with_previous(legacy)
+                with patch.object(store, 'get', wraps=store.get) as reads:
+                    result = self.run_daily(store)
+                expected = {audit['code']: audit['result_sha256'] for audit in previous['input_and_result_identities']}
+                self.assertEqual({audit['code']: audit['previous_result_sha256']
+                                  for audit in result['input_and_result_identities']}, expected)
+                self.assertCountEqual([call.args[0] for call in reads.call_args_list if call.args[0].startswith(prefix)],
+                                      {prefix + (code + '.json' if legacy else bundle_name(code)) for code in expected})
+                self.assertEqual(set(expected), {'sh000001', 'sz399006', '000001', '000002'})
+
+    def test_missing_bundle_member_stays_unknown_and_wrong_generation_cannot_be_published(self):
+        store, prefix, previous = self.with_previous()
+        key = prefix + bundle_name('000001')
+        removed = store.values[key]['details'].pop('000001')
+        store.seed(prefix + '000001.json', removed)
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            result = self.run_daily(store)
+        self.assertNotIn(prefix + '000001.json', [call.args[0] for call in reads.call_args_list])
+        self.assertEqual(store.detail(daily.PREFIX, result['dataset_id'], '000001')['reason_code'],
+                         'PREVIOUS_PROJECTION_FRAME_MISSING')
+        for member in (False, True):
+            store, prefix, previous = self.with_previous()
+            bundle = store.values[prefix + bundle_name('000001')]
+            target = bundle['details']['000001'] if member else bundle
+            target['dataset_id'] = 'f' * 16
+            with self.assertRaisesRegex((RuntimeError, ValueError), 'PREVIOUS_PROJECTION'):
+                self.run_daily(store)
+            self.assertEqual(store.values[daily.PREFIX + 'manifest.json']['dataset_id'], previous['dataset_id'])
 
     def test_manifest_commit_failure_resumes_exact_immutable_results(self):
         store = FakeStore()
@@ -150,7 +225,8 @@ class ProjectionDailyTests(unittest.TestCase):
         store.get = get
         with self.assertRaisesRegex(RuntimeError, 'SOURCE_STORAGE_UNAVAILABLE'):
             self.run_daily(store)
-        self.assertFalse(any(key.startswith(daily.PREFIX) and key.endswith('/000002.json') for key in store.values))
+        self.assertFalse(any(key.startswith(daily.PREFIX) and key.endswith('/' + bundle_name('000002'))
+                             for key in store.values))
         self.assertEqual(self.run_daily(store)['outcome'], 'COMMITTED')
 
     def test_incomplete_batch_restarted_on_another_day_gets_new_availability(self):

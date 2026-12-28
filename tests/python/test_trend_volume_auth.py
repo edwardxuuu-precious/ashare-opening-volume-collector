@@ -1,7 +1,9 @@
 import base64
 import gzip
+import hashlib
 import json
 import types
+from unittest.mock import call
 
 from test_auth_gateway import AuthTests, FakeClientError
 
@@ -27,20 +29,30 @@ class TrendVolumeGateway(AuthTests):
         self.assertEqual(self.auth.handler(self.event(self.paths[0], token=self.token()), None)['statusCode'], 401)
         self.auth.s3.get_object.assert_not_called()
 
-    def test_authenticated_exact_paths_read_same_private_s3_key_without_cache(self):
+    def test_authenticated_legacy_paths_read_original_key_after_only_a_daily_symbol_probe(self):
         self.auth.cognito.get_user.return_value = {'Username': 'research-viewer'}
         payload = {'schema': 'fictional.study', 'rows': [{'code': '601086'}]}
         raw = json.dumps(payload).encode()
         for path in self.paths:
             with self.subTest(path=path):
                 self.auth.s3.reset_mock()
-                self.auth.s3.get_object.return_value = {'Body': types.SimpleNamespace(read=lambda: raw)}
+                key = path.lstrip('/')
+                directory, filename = key.rsplit('/', 1)
+                code = filename[:-5]
+                is_detail = '/daily/' in directory and code not in ('screening', 'manifest', 'status')
+                expected = [call(Bucket='private-data', Key=key)]
+                reads = [{'Body': types.SimpleNamespace(read=lambda: raw)}]
+                if is_detail:
+                    slot = int(hashlib.sha256(code.encode()).hexdigest(), 16) % 32
+                    expected.insert(0, call(Bucket='private-data', Key=f'{directory}/bundle-{slot:02d}.json'))
+                    reads.insert(0, FakeClientError('AccessDenied' if code == '601086' else 'NoSuchKey'))
+                self.auth.s3.get_object.side_effect = reads
                 result = self.auth.handler(self.event(path, token=self.token()), None)
                 self.assertEqual(result['statusCode'], 200)
                 self.assertEqual(json.loads(result['body']), payload)
                 self.assertEqual(result['headers']['cache-control'], 'no-store, private')
                 self.assertEqual(result['headers']['access-control-allow-origin'], self.auth.ORIGIN)
-                self.auth.s3.get_object.assert_called_once_with(Bucket='private-data', Key=path.lstrip('/'))
+                self.assertEqual(self.auth.s3.get_object.call_args_list, expected)
         self.auth.s3.put_object.assert_not_called()
 
     def test_stored_and_transport_gzip_preserve_snapshot_exactly(self):

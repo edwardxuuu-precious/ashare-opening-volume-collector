@@ -30,6 +30,7 @@ class DailyInfrastructureTests(unittest.TestCase):
    self.assertEqual(by_id[rule_id]['NoncurrentVersionExpiration']['NoncurrentDays'],7)
   for rule_id,prefix in (
    ('stock-chips-old-versions-one-day','collector/chips/'),
+   ('stock-chips-model-shards-old-versions-one-day','collector/chips/model-shards/'),
    ('stock-refresh-state-old-versions-one-day','collector/refresh-state.json'),
    ('stock-refresh-status-old-versions-one-day','collector/refresh-status.json'),
    ('stock-dispatcher-state-old-versions-one-day','collector/dispatcher-state.json'),

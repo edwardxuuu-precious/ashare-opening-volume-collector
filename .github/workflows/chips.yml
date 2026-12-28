@@ -38,6 +38,7 @@ jobs:
       cancel-in-progress: false
     outputs:
       published: ${{ steps.source.outputs.published }}
+      source_complete: ${{ steps.source.outcome == 'success' && steps.concentration.outcome == 'success' }}
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && inputs.automatic_origin == '') || vars.DISABLE_CHIPS_UPDATE != 'true') &&
@@ -46,7 +47,9 @@ jobs:
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == 'edwardxuuu-precious/ashare-opening-volume-collector'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 310
+    # Keep the original 310 minutes for source + concentration. The two
+    # readers use separate leases and at most 20 additional minutes each.
+    timeout-minutes: 350
     permissions:
       contents: read
       id-token: write
@@ -57,11 +60,13 @@ jobs:
       STOCK_AS_OF: ${{ inputs.as_of }}
       STOCK_MAX_MINUTES: ${{ inputs.max_minutes || '285' }}
     steps:
-      - name: Reserve the existing job deadline
+      - name: Reserve the original source deadline and private handoff path
         id: budget
         timeout-minutes: 1
         shell: bash
-        run: echo "STOCK_CHIP_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          echo "STOCK_CHIP_JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "STOCK_LOCAL_CHIPS_DIR=$RUNNER_TEMP/chips-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         id: checkout
         timeout-minutes: 3
@@ -112,7 +117,8 @@ jobs:
             STOCK_AS_OF="$FOLLOWUP_AS_OF"
             STOCK_MAX_MINUTES="$FOLLOWUP_MAX_MINUTES"
           fi
-          args=()
+          umask 077
+          args=(--local-chips-dir "$STOCK_LOCAL_CHIPS_DIR")
           if [ -n "$STOCK_AS_OF" ]; then args+=(--as-of "$STOCK_AS_OF"); fi
           python tooling/run_chip_bounded.py --bucket "$STOCK_BUCKET" --max-minutes "${{ steps.source_budget.outputs.compute_minutes }}" "${args[@]}"
           if [ -n "$FOLLOWUP_AS_OF" ]; then
@@ -133,7 +139,7 @@ jobs:
           set -euo pipefail
           draft="$RUNNER_TEMP/concentration-two-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
           set +e
-          timeout --signal=TERM --kill-after=10s 1190s python -m backend.chips.concentration_publication --bucket "$STOCK_BUCKET" --max-minutes 20 --workers 4 --out "$draft" --publish
+          timeout --signal=TERM --kill-after=10s 1190s python -m backend.chips.concentration_publication --bucket "$STOCK_BUCKET" --local-chips-dir "$STOCK_LOCAL_CHIPS_DIR" --max-minutes 20 --workers 4 --out "$draft" --publish
           result=$?
           set -e
           if [ "$result" = 124 ] || [ "$result" = 137 ] || [ "$result" = 130 ] || [ "$result" = 143 ]; then
@@ -159,29 +165,47 @@ jobs:
           PY
           fi
           exit "$result"
+      # The source process has already released its lease. Keep failures
+      # visible while allowing each reader to finish independently.
+      - name: Publish golden projection from the committed private scan
+        id: golden_projection
+        if: >-
+          ${{ !cancelled() && steps.source.outcome == 'success' &&
+          steps.source.outputs.published == 'true' && steps.concentration.outcome == 'success' &&
+          vars.DISABLE_GOLDEN_PROJECTION_UPDATE != 'true' }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          STOCK_AS_OF: ${{ steps.followup.outputs.as_of || inputs.as_of }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$STOCK_AS_OF" ]; then args+=(--as-of "$STOCK_AS_OF"); fi
+          python -m backend.golden_projection.daily --bucket "$STOCK_BUCKET" --max-seconds 900 --workers 8 --local-chips-dir "$STOCK_LOCAL_CHIPS_DIR" "${args[@]}"
+      - name: Publish trend volume from the committed private scan
+        id: trend_volume
+        if: >-
+          ${{ !cancelled() && steps.source.outcome == 'success' &&
+          steps.source.outputs.published == 'true' && steps.concentration.outcome == 'success' &&
+          vars.DISABLE_TREND_VOLUME_UPDATE != 'true' }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          STOCK_AS_OF: ${{ steps.followup.outputs.as_of || inputs.as_of }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$STOCK_AS_OF" ]; then args+=(--as-of "$STOCK_AS_OF"); fi
+          python -m backend.trend_volume.daily --bucket "$STOCK_BUCKET" --max-seconds 900 --workers 8 --local-chips-dir "$STOCK_LOCAL_CHIPS_DIR" "${args[@]}"
       - name: Bounded source health check
         if: inputs.mode == 'probe'
         run: python -m backend.chips.probe
 
-  golden-projection:
-    needs: chips
-    if: needs.chips.result == 'success' && needs.chips.outputs.published == 'true' && vars.DISABLE_GOLDEN_PROJECTION_UPDATE != 'true'
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/golden-projection.yml
-
-  trend-volume:
-    needs: chips
-    if: needs.chips.result == 'success' && needs.chips.outputs.published == 'true' && vars.DISABLE_TREND_VOLUME_UPDATE != 'true'
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/trend-volume.yml
-
   golden:
     needs: chips
-    if: needs.chips.result == 'success' && needs.chips.outputs.published == 'true' && vars.DISABLE_GOLDEN_UPDATE != 'true'
+    if: >-
+      ${{ !cancelled() && needs.chips.outputs.source_complete == 'true' &&
+      needs.chips.outputs.published == 'true' && vars.DISABLE_GOLDEN_UPDATE != 'true' }}
     permissions:
       contents: read
       id-token: write

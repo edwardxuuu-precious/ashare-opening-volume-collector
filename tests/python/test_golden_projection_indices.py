@@ -130,14 +130,14 @@ class IndexProjectionTests(unittest.TestCase):
         self.assertEqual(manifest['index_symbols'], list(index_sources.INDEX_SYMBOLS))
         self.assertNotEqual(manifest['index_source_dataset_id'], manifest['source_dataset_id'])
         for spec in index_sources.INDEX_SPECS:
-            detail = store.values[daily.PREFIX + result['dataset_id'] + '/' + spec.code + '.json']
+            detail = store.detail(daily.PREFIX, result['dataset_id'], spec.code)
             self.assertEqual(detail['source_dataset_id'], manifest['index_source_dataset_id'])
             self.assertEqual(detail['row']['source_status'], 'KNOWN')
             self.assertEqual(detail['source']['price_unit'], 'INDEX_POINTS')
             self.assertEqual(detail['source']['volume_unit'], 'SHARES')
             self.assertTrue(detail['source']['key'].endswith('/' + spec.code + '.json'))
             self.assertNotIn('chips', detail['source']['key'])
-        stock = store.values[daily.PREFIX + result['dataset_id'] + '/000001.json']
+        stock = store.detail(daily.PREFIX, result['dataset_id'], '000001')
         self.assertEqual(stock['source_dataset_id'], manifest['source_dataset_id'])
         self.assertTrue(stock['source']['key'].startswith(daily.SOURCE_PREFIX))
         calls.clear()
@@ -148,12 +148,12 @@ class IndexProjectionTests(unittest.TestCase):
     def test_missing_then_recovered_input_changes_same_day_publication_identity(self):
         store, calls = FakeStore(), []
         first = self.run_daily(store, calls, ('sz399006',))
-        missing = store.values[daily.PREFIX + first['dataset_id'] + '/sz399006.json']
+        missing = store.detail(daily.PREFIX, first['dataset_id'], 'sz399006')
         self.assertEqual(missing['row']['source_status'], 'UNKNOWN')
         self.assertIsNone(missing['source']['key'])
         recovered = self.run_daily(store, calls)
         self.assertNotEqual(first['dataset_id'], recovered['dataset_id'])
-        current = store.values[daily.PREFIX + recovered['dataset_id'] + '/sz399006.json']
+        current = store.detail(daily.PREFIX, recovered['dataset_id'], 'sz399006')
         self.assertEqual(current['row']['source_status'], 'KNOWN')
 
     def test_first_index_may_have_no_prior_but_declared_missing_prior_is_not_hidden(self):
@@ -169,7 +169,7 @@ class IndexProjectionTests(unittest.TestCase):
                 store.seed(daily.PREFIX + old['dataset_id'] + '/manifest.json', old)
                 result = self.run_daily(store, calls)
                 for code in index_sources.INDEX_SYMBOLS:
-                    detail = store.values[daily.PREFIX + result['dataset_id'] + '/' + code + '.json']
+                    detail = store.detail(daily.PREFIX, result['dataset_id'], code)
                     self.assertEqual(detail['row']['source_status'], 'UNKNOWN' if previously_declared else 'KNOWN')
                     if previously_declared:
                         self.assertEqual(detail['reason_code'], 'PREVIOUS_PROJECTION_FRAME_MISSING')

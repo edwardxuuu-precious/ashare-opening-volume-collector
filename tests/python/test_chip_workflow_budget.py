@@ -51,6 +51,19 @@ class Deadline(unittest.TestCase):
             command, minutes = supervise.call_args.args
             self.assertEqual(minutes, 265)
             self.assertEqual(command[command.index('--max-minutes') + 1], '265')
+            self.assertNotIn('--local-chips-dir', command)
+
+    def test_supervisor_forwards_optional_private_cache_without_changing_deadline(self):
+        directory = '/runner temp/chips-123-1'
+        argv = ['run_chip_bounded.py', '--bucket', 'INVENTED', '--max-minutes', '285',
+                '--as-of', '2026-11-02', '--local-chips-dir', directory]
+        with patch.dict(os.environ, ENV), patch.object(bounded, 'datetime') as clock, \
+                patch('sys.argv', argv), patch.object(bounded, 'supervise', return_value=(0, False, True)) as supervise:
+            clock.now.return_value = T0 + timedelta(minutes=12)
+            self.assertEqual(bounded.main(), 0)
+            command, minutes = supervise.call_args.args
+            self.assertEqual(minutes, 265)
+            self.assertEqual(command[-4:], ['--as-of', '2026-11-02', '--local-chips-dir', directory])
 
     def test_invalid_start_or_exhausted_verifier_never_extends_deadline(self):
         for value in ('', 'nan', '-1', '1.5', str(int(T0.timestamp()) + 31)):
@@ -81,7 +94,7 @@ class Workflow(unittest.TestCase):
         self.steps = {step.get('id'): step for step in self.job['steps'] if step.get('id')}
 
     def test_canonical_workflow_keeps_two_group_derivation_and_fixed_schedule(self):
-        self.assertEqual(self.job['timeout-minutes'], '310')
+        self.assertEqual(self.job['timeout-minutes'], '350')
         self.assertEqual([x['cron'] for x in self.workflow['on']['schedule']], ['40 7 * * *', '20 13 * * *', '20 18 * * *'])
         command = self.steps['concentration']['run']
         self.assertIn('backend.chips.concentration_publication', command)
@@ -90,6 +103,29 @@ class Workflow(unittest.TestCase):
         self.assertIn('--max-minutes 20', command)
         self.assertNotIn('--reuse-verified-v2', command)
         self.assertEqual(self.steps['concentration']['timeout-minutes'], '21')
+
+    def test_reader_timeouts_are_added_after_source_and_concentration(self):
+        self.assertEqual(self.job['concurrency'], {'group': 'stock-chip-writer', 'cancel-in-progress': 'false'})
+        self.assertIn('STOCK_LOCAL_CHIPS_DIR=$RUNNER_TEMP/chips-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}',
+                      self.steps['budget']['run'])
+        ids = list(self.steps)
+        self.assertLess(ids.index('source'), ids.index('concentration'))
+        minutes = budget.SOURCE_MINUTES + int(self.steps['concentration']['timeout-minutes']) + budget.OUTER_SLACK_MINUTES
+        self.assertEqual(minutes, 310)
+        for reader in ('golden_projection', 'trend_volume'):
+            self.assertGreater(ids.index(reader), ids.index('concentration'))
+            step = self.steps[reader]
+            self.assertEqual(step['timeout-minutes'], '20')
+            self.assertIn(f'python -m backend.{reader}.daily', step['run'])
+            self.assertIn('--max-seconds 900 --workers 8', step['run'])
+            self.assertEqual(step['env']['STOCK_AS_OF'], '${{ steps.followup.outputs.as_of || inputs.as_of }}')
+            self.assertIn('--as-of "$STOCK_AS_OF"', step['run'])
+            minutes += int(step['timeout-minutes'])
+        self.assertEqual(minutes, int(self.job['timeout-minutes']))
+        self.assertLess(minutes * 60, int(self.steps['credentials']['with']['role-duration-seconds']))
+        for step_id in ('source', 'concentration', 'golden_projection', 'trend_volume'):
+            self.assertIn('--local-chips-dir "$STOCK_LOCAL_CHIPS_DIR"', self.steps[step_id]['run'])
+        self.assertNotIn('upload-artifact', self.raw)
 
     def test_setup_has_a_bound_and_source_uses_the_allocated_runtime(self):
         self.assertEqual(self.job['steps'][0]['id'], 'budget')

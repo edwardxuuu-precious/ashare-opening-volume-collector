@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import gzip
+import hashlib
 import io
 import json
 import math
@@ -38,8 +39,10 @@ CYCLE = 'data/cycle-bottom/'
 PRIVATE = 'collector/chips/'
 RAW = PRIVATE + 'raw/'
 MODEL = PRIVATE + 'model/'
+MODEL_SHARDS = PRIVATE + 'model-shards/'
 STATE = PRIVATE + 'state.json'
 ANNOTATIONS = WORKBENCH + 'annotations/'
+CONTROL_PREFIXES = (ANNOTATIONS, MODEL, MODEL_SHARDS)
 PUBLICATION = CHIPS + 'concentration-publication.json'
 # src/lib/video-space.ts (f251f47) stores fixed chip/ETF examples here.
 # They have no per-generation projection manifest or batch document.
@@ -53,11 +56,12 @@ ROOTS = {prefix + name + '.json': prefix for prefix in FAMILIES
 ROOTS.update({STATE: CHIPS, PUBLICATION: CHIPS})
 ID = re.compile('[a-f0-9]{16}')
 STOCK = re.compile(r'[0-9]{6}\.json')
+DETAIL_BUNDLE = r'bundle-(?:[0-2][0-9]|3[01])'
 # Only known direct children are eligible. Unknown layouts retain the whole generation.
 LAYOUT = {
-    CHIPS: re.compile(r'(?:[0-9]{6}|screening|golden|concentration(?:-v2|-two-v1)?)\.json'),
-    PROJECTION: re.compile(r'(?:[0-9]{6}|sh000001|sz399006|screening|batch|manifest)\.json'),
-    TREND: re.compile(r'(?:[0-9]{6}|screening)\.json'),
+    CHIPS: re.compile(r'(?:[0-9]{6}|screening|golden|raw-lineage|concentration(?:-v2|-two-v1)?)\.json'),
+    PROJECTION: re.compile(r'(?:[0-9]{6}|sh000001|sz399006|screening|batch|manifest|' + DETAIL_BUNDLE + r')\.json'),
+    TREND: re.compile(r'(?:[0-9]{6}|screening|' + DETAIL_BUNDLE + r')\.json'),
     TRIANGLES: re.compile(r'(?:bundle-[0-9]{3}|screening|manifest)\.json'),
     RAW: re.compile(r'[0-9]{6}(?:-current-quote|-trade-status|-[a-f0-9]{16})?\.json'),
 }
@@ -90,6 +94,10 @@ def unique_object(pairs):
 
 def invalid_number(_):
     raise Unsafe('non-finite JSON value')
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
 class Store:
@@ -126,6 +134,8 @@ class Store:
 
     def read(self, key, etag=None, *, optional=False):
         limit = 128 * 1024 * 1024 if key == STATE or key.startswith(PRIVATE + 'recovery/') else 24 * 1024 * 1024
+        if key.startswith(MODEL_SHARDS):
+            limit = 256 * 1024 * 1024
         # StreamingBody failures after the headers aren't retried by the SDK.
         # Only a truncated transport may retry once against the exact same ETag.
         for attempt in range(2):
@@ -211,7 +221,7 @@ class Inventory:
         group = self.groups[prefix, gen]
         check(key not in group, f'duplicate inventory item: {key}')
         group[key] = item
-        if key in ROOTS or key in LEASES or key.startswith((ANNOTATIONS, MODEL)):
+        if key in ROOTS or key in LEASES or key.startswith(CONTROL_PREFIXES):
             self.controls[key] = item
 
     def scan(self, store):
@@ -301,6 +311,7 @@ class Plan:
         self.cutoff = inventory.started - min_age_hours * 3600
         self.stats = Counter()
         self.inspected = set()
+        self.lineage_digests = {}
         self.complete = False
 
     def pin(self, prefix, gen, reason):
@@ -385,11 +396,16 @@ class Plan:
             elif any(not LAYOUT[prefix].fullmatch(k[len(prefix) + 17:]) for k in group):
                 self.pin(*pair, 'unknown layout')
         for key, item in self.inv.controls.items():
-            if key in LEASES or key.startswith(MODEL):
+            if key in LEASES or key.startswith((MODEL, MODEL_SHARDS)):
                 continue
             doc = self.store.read(key, item.etag)
             validate_control(key, doc)
             self.links(ROOTS.get(key, WORKBENCH), doc, key)
+            if key == CHIPS + 'manifest.json' and 'raw_lineage_sha256' in doc:
+                gen = doc['dataset_id']
+                index = f'{CHIPS}{gen}/raw-lineage.json'
+                check(index in self.inv.groups.get((CHIPS, gen), {}), f'missing published index: {index}')
+                self.lineage_digests[gen] = doc['raw_lineage_sha256']
             if key == STATE:
                 self.stats['state_rows'] = len(doc['rows'])
                 self.stats['state_raw_paths'] = sum(isinstance(v, str) and v.startswith(RAW)
@@ -420,17 +436,21 @@ class Plan:
         if prefix == MODEL:
             doc = self.store.read(key, self.inv.groups[MODEL, ''][key].etag)
             check(doc.get('security_id') == code, key)
-            raw_key = doc.get('_source_raw_key')
-            candidates = [raw_key] if raw_key else []
+            candidates = [doc[k] for k in ('_source_raw_key', '_archive_base_key') if doc.get(k)]
         else:
             doc = self.store.read(key, self.inv.groups[prefix, gen][key].etag)
             check(doc.get('dataset_id') == gen and doc.get('security_id') == code
                   and doc.get('schema') == 'stock.chips.market.stock.v1', key)
             candidates = archive_keys(doc)
-            for field in ('prior_source_raw_key', 'original_history_raw_key', 'same_session_cached_raw_key'):
+            for field in ('prior_source_raw_key', 'original_history_raw_key', 'same_session_cached_raw_key',
+                          'archive_base_raw_key'):
                 pointer = doc.get('source', {}).get(field)
                 if pointer:
                     candidates.append(pointer)
+        return self.raw_ids(candidates, code, key)
+
+    @staticmethod
+    def raw_ids(candidates, code, key):
         ids = set()
         for path in candidates:
             check(isinstance(path, str) and path.startswith(RAW), key)
@@ -440,7 +460,60 @@ class Plan:
                 ids.add(directory)
         return ids
 
+    def pin_lineage(self, gen, group):
+        key = f'{CHIPS}{gen}/raw-lineage.json'
+        if key not in group:
+            return False
+        # The same immutable index must describe exactly the frames in this
+        # LIST, including their ETags. Never trust a stale or partial index.
+        doc = self.store.read(key, group[key].etag)
+        self.stats['lineage_GET'] += 1
+        checksum = doc.pop('sha256', None)
+        check(checksum == digest(doc) and self.lineage_digests.get(gen, checksum) == checksum,
+              f'lineage digest mismatch: {key}')
+        frames = sorted([name[:6], item.etag] for path, item in group.items()
+                        if STOCK.fullmatch(name := path.rsplit('/', 1)[-1]))
+        check(doc.get('schema') == 'stock.chips.raw-lineage.v1' and doc.get('dataset_id') == gen
+              and frames and doc.get('frames_sha256') == digest(frames), f'lineage frame mismatch: {key}')
+        ids, paths = doc.get('raw_generations'), doc.get('raw_keys')
+        check(isinstance(ids, list) and gen in ids and all(isinstance(v, str) and ID.fullmatch(v) for v in ids)
+              and ids == sorted(set(ids)), f'bad lineage generations: {key}')
+        # Repair paths are outside the generational delete allowlist. Require
+        # an explicit known layout so a generation cannot be hidden here.
+        codes = {code for code, _ in frames}
+        check(isinstance(paths, list) and all(
+            isinstance(path, str) and re.fullmatch(RAW + r'repair-[0-9]{4}-[0-9]{2}-[0-9]{2}/[^/]+', path)
+            and LAYOUT[RAW].fullmatch(path.rsplit('/', 1)[1]) and path.rsplit('/', 1)[1][:6] in codes
+            for path in paths) and paths == sorted(set(paths)), f'bad lineage raw keys: {key}')
+        for raw in ids:
+            self.pin(RAW, raw, key)
+        self.stats['indexed_frames'] += len(frames)
+        self.stats['non_generation_raw_keys'] += len(paths)
+        return True
+
+    def pin_model_shard(self, key, item):
+        doc = self.store.read(key, item.etag)
+        self.stats['model_shard_GET'] += 1
+        shard = doc.get('shard')
+        check(doc.get('schema') == 'stock.chips.model-shard.v1' and type(shard) is int and 0 <= shard < 64
+              and key == f'{MODEL_SHARDS}shard-{shard:02d}.json' and isinstance(doc.get('models'), dict), key)
+        for code, model in doc['models'].items():
+            check(re.fullmatch('[0-9]{6}', code) and isinstance(model, dict) and model.get('security_id') == code
+                  and int(hashlib.sha256(code.encode()).hexdigest(), 16) % 64 == shard, key)
+            candidates = [model[k] for k in ('_source_raw_key', '_archive_base_key') if model.get(k)]
+            for raw in self.raw_ids(candidates, code, key):
+                self.pin(RAW, raw, key)
+
     def replay(self):
+        indexed = set()
+        for (prefix, gen), group in self.inv.groups.items():
+            if prefix == CHIPS and gen and (prefix, gen) in self.reasons and self.pin_lineage(gen, group):
+                indexed.add(gen)
+        # Model pointers are independent of the last committed generation.
+        # Read large shards serially to bound memory even with many workers.
+        if self.raw_count():
+            for key, item in self.inv.groups.get((MODEL_SHARDS, ''), {}).items():
+                self.pin_model_shard(key, item)
         # archive_keys can only select this stock's raw files. Protect entire
         # generations; once all candidates for a code are pinned, further GETs
         # for that code cannot affect the decision.
@@ -451,7 +524,7 @@ class Plan:
                     by_code[key.rsplit('/', 1)[-1][:6]].add(gen)
         sources = defaultdict(list)
         for (prefix, gen), group in self.inv.groups.items():
-            if prefix == MODEL or (prefix == CHIPS and gen and (CHIPS, gen) in self.reasons):
+            if prefix == MODEL or (prefix == CHIPS and gen and gen not in indexed and (CHIPS, gen) in self.reasons):
                 for key in group:
                     name = key.rsplit('/', 1)[-1]
                     if STOCK.fullmatch(name):
@@ -528,10 +601,10 @@ class Plan:
 
     def changed_controls(self):
         def check_prefix(prefix):
-            listing = self.store.listing(prefix, branches=None if prefix in (MODEL, ANNOTATIONS) else [])
-            return {k: item for k, item in listing if k in ROOTS or k in LEASES or k.startswith((ANNOTATIONS, MODEL))}
+            listing = self.store.listing(prefix, branches=None if prefix in CONTROL_PREFIXES else [])
+            return {k: item for k, item in listing if k in ROOTS or k in LEASES or k.startswith(CONTROL_PREFIXES)}
 
-        parents = {key.rpartition('/')[0] + '/' for key in (*ROOTS, *LEASES)} | {ANNOTATIONS, MODEL}
+        parents = {key.rpartition('/')[0] + '/' for key in (*ROOTS, *LEASES)} | set(CONTROL_PREFIXES)
         with ThreadPoolExecutor(self.store.workers) as pool:
             latest = {k: v for result in pool.map(check_prefix, parents) for k, v in result.items()}
         return sorted(k for k in latest.keys() | self.inv.controls.keys()

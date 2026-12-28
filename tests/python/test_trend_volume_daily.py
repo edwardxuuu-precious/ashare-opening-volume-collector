@@ -4,13 +4,17 @@ from datetime import datetime, timezone
 import gzip
 import hashlib
 import io
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from backend.chips.calendar import sessions
+from backend.chips.handoff import save_frame, seal_frames
+from backend.detail_bundles import bundle_name
 from backend.trend_volume import daily
 from backend.trend_volume.model import (ORIGINAL_V3_SHA256, RULE_ID, PARAMETER_SHA256,
                                         classify_frame, encoded, digest)
@@ -71,6 +75,18 @@ class FakeStore:
         self.values[daily.SOURCE_MANIFEST]['screening_sha256'] = digest(encoded(self.values[key]))
         return key
 
+    def handoff(self, root):
+        # Match the byte order returned by FakeStore.get for frame identity checks.
+        digests = {}
+        for row in self.values[daily.SOURCE_PREFIX + SOURCE + '/screening.json']['rows']:
+            code = row['security_id']
+            frame = self.values[daily.SOURCE_PREFIX + SOURCE + '/' + code + '.json']
+            digests[code] = save_frame(root, json.loads(encoded(frame)))
+        self.values[daily.SOURCE_MANIFEST]['frame_index_sha256'] = seal_frames(root, SOURCE, digests)
+
+    def detail(self, prefix, dataset, code):
+        return self.values[prefix + dataset + '/' + bundle_name(code)]['details'][code]
+
     def seed(self, key, value):
         self.values[key] = deepcopy(value)
         self.etags[key] = 'version-1'
@@ -102,6 +118,60 @@ class FakeStore:
 
 
 class DailyTrendTests(unittest.TestCase):
+    def test_local_handoff_uses_only_verified_frames_and_seals_one_bundle_per_bucket(self):
+        with TemporaryDirectory() as folder:
+            store = FakeStore(('selected', 'watching'))
+            root = Path(folder)
+            store.handoff(root)
+            (root / SOURCE / '000002.json').write_bytes(encoded(frame('000002', 'selected')))
+            with patch.object(store, 'get', wraps=store.get) as reads:
+                result = daily.run(store, as_of=AS_OF, local_chips_dir=root, progress=None)
+            self.assertEqual([call.args[0] for call in reads.call_args_list if call.kwargs.get('source')],
+                             [daily.SOURCE_PREFIX + SOURCE + '/000002.json'])
+        self.assertEqual(result['counts']['WATCHING'], 1)
+        self.assertEqual(result['counts']['SELECTED'], 1)
+        prefix = daily.PREFIX + result['dataset_id'] + '/'
+        self.assertEqual([key for key in store.writes if key.startswith(prefix)],
+                         [prefix + 'bundle-26.json', prefix + 'screening.json'])
+        bundle = store.values[prefix + 'bundle-26.json']
+        self.assertEqual(bundle['dataset_id'], result['dataset_id'])
+        self.assertEqual(set(bundle['details']), {'000001', '000002'})
+        for audit in result['input_and_result_identities']:
+            self.assertEqual(audit['result_sha256'], digest(encoded(bundle['details'][audit['code']])))
+            self.assertEqual(audit['source_sha256'], digest(encoded(store.values[audit['source_key']])))
+
+    def test_bundle_is_compressed_create_only_and_must_fit_gateway_bounds(self):
+        store = self.storage_with(None)
+        key = daily.PREFIX + DATASET + '/bundle-26.json'
+        value = {'dataset_id': DATASET, 'details': {'000001': classify(frame())}}
+        with patch.object(store.s3, 'put_object', create=True, return_value={'ETag': 'etag'}) as put:
+            store.put_immutable(key, value)
+            self.assertEqual(put.call_args.kwargs['ContentEncoding'], 'gzip')
+            self.assertEqual(put.call_args.kwargs['IfNoneMatch'], '*')
+            self.assertEqual(gzip.decompress(put.call_args.kwargs['Body']), encoded(value))
+            for name in ('MAX_BUNDLE_BYTES', 'MAX_BUNDLE_DECODED'):
+                with patch.object(daily, name, 1), self.assertRaisesRegex(ValueError, 'READER_BOUND'):
+                    store.put_immutable(key, value)
+            self.assertEqual(put.call_count, 1)
+
+    def test_deadline_does_not_leave_a_partial_immutable_bundle(self):
+        store = FakeStore(('selected', 'watching'))
+        expired = [False]
+        original = store.get
+
+        def get(key, **kwargs):
+            if key.endswith('/000001.json'):
+                expired[0] = True
+            return original(key, **kwargs)
+
+        with patch.object(store, 'get', side_effect=get), patch.object(
+                daily.time, 'monotonic', side_effect=lambda: 1000 if expired[0] else 0):
+            result = daily.run(store, as_of=AS_OF, workers=1, max_seconds=120, progress=None)
+        self.assertEqual((result['outcome'], result['scanned']), ('INCOMPLETE', 1))
+        self.assertFalse(any('/bundle-' in key for key in store.writes))
+        self.assertNotIn(daily.PREFIX + 'manifest.json', store.values)
+        self.assertEqual(daily.run(store, as_of=AS_OF, progress=None)['outcome'], 'COMMITTED')
+
     def test_bound_screen_repeat_is_metadata_only_and_changed_screen_is_checked(self):
         store = FakeStore()
         key = store.bind_screen()

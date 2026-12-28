@@ -20,7 +20,10 @@ from .golden import VERSION as GOLDEN_VERSION,grid_row as golden_row,document as
 from .current_quote import collect as collect_final_quotes,overlay as overlay_final_quote,renormalize as renormalize_final_quotes
 from .listing import trusted_listing,restore_archived_listing_facts
 from .display import display_frame,response_upper_bound,MAX_BROWSER_PROFILE_BINS
-from .history import archive_keys
+from .history import archive_keys,archive_bytes
+from .handoff import save_frame,seal_frames
+from .model_shards import ModelShard,grouped,shard_id
+from .raw_cache import appended_archive,bind_cache,read_cached
 from .suspension_evidence import extract as extract_saved_suspension,overlay as overlay_saved_suspension
 from .limit_reference import prepared as reference_prepared,closing_pool,fetch_closing_pool,fetch_reference,corroborate_quantity,archived_corroboration,archived_reference,merge_reference_evidence
 
@@ -87,7 +90,7 @@ def implementation_identity():
     """Bind resumed batches and exact model caches to their actual source."""
     root=Path(__file__).parent
     hashes={name:hashlib.sha256((root/name).read_text(encoding='utf-8').replace('\r\n','\n').encode()).hexdigest()
-        for name in ('runner.py','source.py','baostock_history.py','ths_history.py','listing.py','display.py','model.py','eastmoney_model.py','ohlc4_input.py','current_quote.py','screen.py','calendar.py','limit_reference.py','golden.py','price_geometry.py','stability.py','suspension_evidence.py')}
+        for name in ('runner.py','model_shards.py','handoff.py','raw_cache.py','history.py','source.py','baostock_history.py','ths_history.py','listing.py','display.py','model.py','eastmoney_model.py','ohlc4_input.py','current_quote.py','screen.py','calendar.py','limit_reference.py','golden.py','price_geometry.py','stability.py','suspension_evidence.py')}
     transport=root.parent/'scripts'/'baostock_source.py'
     hashes['baostock_source.py']=hashlib.sha256(transport.read_text(encoding='utf-8').replace('\r\n','\n').encode()).hexdigest()
     status_source=root.parent/'scripts'/'exchange_status.py'
@@ -197,7 +200,9 @@ class Storage:
             if e.response['Error']['Code'] in ('NoSuchKey','404'): return None,None
             raise
     def put(self,key,value,*,match=None,new=False,compressed=False):
-        raw=encoded(value);args={'Bucket':self.bucket,'Key':key,'Body':gzip.compress(raw,mtime=0) if compressed else raw,
+        raw=encoded(value)
+        level=4 if key.startswith('collector/chips/model-shards/') else 9
+        args={'Bucket':self.bucket,'Key':key,'Body':gzip.compress(raw,compresslevel=level,mtime=0) if compressed else raw,
             'ContentType':'application/json; charset=utf-8','CacheControl':'no-store, private','ServerSideEncryption':'AES256'}
         if compressed: args['ContentEncoding']='gzip'
         if match: args['IfMatch']=match
@@ -295,7 +300,7 @@ def resume_quote_inputs(store,source,state,state_etag):
         old_slot=state['active_slot']
         dataset=hashlib.sha256(encoded([old_slot,state['execution_identity'],now()])).hexdigest()[:16]
         state=deepcopy(state)
-        state.update(dataset_id=dataset,active_slot=dataset,previous_slot=old_slot,rows={},retry_failed=False,
+        state.update(dataset_id=dataset,active_slot=dataset,previous_slot=old_slot,rows={},frame_records={},retry_failed=False,
             quote_refresh_parent_checkpoint=archive)
         state.setdefault('actual_limits',{})[day]=quotes
         state['limit_receipts']=receipts
@@ -419,14 +424,80 @@ CHECKPOINT_STOCK_INTERVAL=500
 CHECKPOINT_SECONDS=300
 LEASE_RENEW_SECONDS=45
 
+def put_immutable(store, key, value, conflict):
+    """Read only on conditional conflict. Never accept a different payload."""
+    try:
+        return store.put(key, value, new=True, compressed=True)
+    except Exception as exc:
+        error = getattr(exc, 'response', {}).get('Error', {}).get('Code')
+        if error not in ('PreconditionFailed', '412', 'ConditionalRequestConflict', '409') and str(exc) != 'PRECONDITION_FAILED':
+            raise
+        try:
+            existing, etag = store.get(key)
+        except Exception as read_error:
+            raise _ArchiveConflict(conflict) from read_error
+        if existing is None or encoded(existing) != encoded(value):
+            raise _ArchiveConflict(conflict) from exc
+        return etag
+
+
+def frame_record(frame, etag, local_chips_dir):
+    keys = set(archive_keys(frame))
+    source = frame.get('source', {})
+    for field in ('prior_source_raw_key', 'original_history_raw_key', 'same_session_cached_raw_key',
+                  'archive_base_raw_key'):
+        if source.get(field):
+            keys.add(source[field])
+    return {'etag': str(etag), 'raw': sorted(keys), 'sha256': save_frame(local_chips_dir, frame)}
+
+
+def raw_lineage(dataset_id, frames):
+    generations, other = set(), set()
+    for code, record in frames.items():
+        for key in record['raw']:
+            match = re.fullmatch(r'collector/chips/raw/([a-f0-9]{16}|repair-\d{4}-\d{2}-\d{2})/'
+                                 + code + r'(?:-current-quote|-trade-status|-[a-f0-9]{16})?\.json', key)
+            if not match:
+                raise ValueError('INVALID_RAW_LINEAGE_KEY')
+            if match[1].startswith('repair-'):
+                other.add(key)
+            else:
+                generations.add(match[1])
+    identities = sorted([code, record['etag']] for code, record in frames.items())
+    doc = {'schema': 'stock.chips.raw-lineage.v1', 'dataset_id': dataset_id,
+           'frames_sha256': hashlib.sha256(encoded(identities)).hexdigest(),
+           'raw_generations': sorted(generations), 'raw_keys': sorted(other)}
+    doc['sha256'] = hashlib.sha256(encoded(doc)).hexdigest()
+    return doc
+
+
+def _owned(store, owner):
+    lease,_=store.get('collector/chips/lease.json')
+    if not lease or lease.get('owner')!=owner or lease.get('expires',0)<=time.time():
+        raise RuntimeError('CHIP_WRITER_LEASE_LOST')
+
+
 def _calculate(store,source,stock,ctx,*,defer_missing=False):
+    """Single-stock entry point. The batch path shares one shard across workers."""
+    code=stock['code']
+    shard=ModelShard(store,shard_id(code))
+    row,model,_=_calculate_stock(store,source,stock,ctx,shard.models.get(code),defer_missing)
+    shard.update(code,model)
+    shard.flush(lambda: _owned(store,ctx['owner']))
+    return row
+
+
+def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
     slot,dataset,days,as_of=ctx['slot'],ctx['dataset'],ctx['days'],ctx['as_of']
     state=ctx
+    # A previous attempt may have sealed raw input before losing the PUT response.
+    fresh=ctx.get('fresh') and not retrying
     references=state.get('historical_references',{}).get(stock['code'])
     def own():
-        lease,_=store.get('collector/chips/lease.json')
-        if not lease or lease.get('owner')!=ctx['owner'] or lease.get('expires',0)<=time.time():
-            raise RuntimeError('CHIP_WRITER_LEASE_LOST')
+        _owned(store,ctx['owner'])
+    def completed(display,etag,model=None):
+        record=frame_record(display,etag,ctx.get('local_chips_dir'))
+        return display['screening_row'],model,record
     def preserve_rejected(entries):
         links=[]
         for entry in entries[:4]:
@@ -523,7 +594,7 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
         own();store.put(key,{'private_archive_key':key,'bundle':bundle},new=True,compressed=True)
         suspension_input_keys.append(key)
         return bundle
-    def preserve_archive(value,cached=None):
+    def preserve_archive(value,cached):
         """Bind reused frames to verified final bytes before their lineage changes."""
         expected=value.get('source',{}).get('sha256')
         if (not re.fullmatch('[0-9]{6}',stock['code']) or value.get('security_id')!=stock['code']):
@@ -539,10 +610,7 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
             checked[key]=False
             if not saved or saved.get('receipt',{}).get('sha256')!=expected:return False
             try:
-                text=saved['raw_base64']
-                if not isinstance(text,str) or len(text)>3*1024*1024:
-                    raise ValueError('ARCHIVE_BOUND')
-                raw=base64.b64decode(text,validate=True)
+                raw=archive_bytes(saved,stock['code'],expected,lambda k:store.get(k)[0])
                 decoded=json.loads(raw)
             except (KeyError,TypeError,ValueError) as exc:
                 raise RuntimeError('SOURCE_ARCHIVE_BYTES_INVALID') from exc
@@ -552,11 +620,12 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
                 or decoded['data'].get('code')!=stock['code']
                 or saved['receipt'].get('provider','EASTMONEY')!=value['source'].get('provider','EASTMONEY')):
                 raise RuntimeError('SOURCE_ARCHIVE_IDENTITY_MISMATCH')
+            if 'append_v1' in saved:
+                value['source']['archive_base_raw_key']=saved['receipt']['archive_base_raw_key']
             checked[key]=True
             return True
         key=value.get('source',{}).get('same_session_cached_raw_key')
         if verified(key):return cached
-        if cached is None:cached,_=store.get(f'collector/chips/model/{stock["code"]}.json')
         identity=ctx.get('execution_identity',{})
         if (not cached or cached.get('security_id')!=stock['code']
             or cached.get('_calculated_as_of')!=as_of
@@ -568,7 +637,7 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
             raise RuntimeError('SOURCE_ARCHIVE_BINDING_UNAVAILABLE')
         value['source']={**value['source'],'same_session_cached_raw_key':cached['_source_raw_key']}
         return cached
-    def publish(value):
+    def publish(value,model=None):
         apply_price_position(value['screening_row'],value.get('snapshots',{}).get(as_of))
         no_trade=set(stock.get('confirmed_no_trade_sessions',[]))
         no_trade.update(value.get('source_audit',{}).get('confirmed_no_trade_sessions',[]))
@@ -600,20 +669,23 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
         bound=response_upper_bound(display)
         if bound>=5900000:raise ValueError('STOCK_DISPLAY_EXCEEDS_AUTHENTICATED_API_LIMIT')
         display['screening_row']['display_response_upper_bound_bytes']=bound
-        own();store.put(key,display,new=True,compressed=True)
+        own()
+        return completed(display,put_immutable(store,key,display,'IMMUTABLE_FRAME_CONFLICT'),model)
     key=f'data/chips/daily/{slot}/{stock["code"]}.json'
-    existing,_=store.get(key)
-    if existing:
+    existing,etag=(None,None) if fresh else store.get(key)
+    if existing is not None:
         if existing.get('dataset_id')!=dataset or existing.get('security_id')!=stock['code']:
             raise RuntimeError('IMMUTABLE_FRAME_CONFLICT')
-        return existing['screening_row']
+        return completed(existing,etag)
+    # The first upgraded run lazily migrates existing one-stock caches.
+    if cache is None:
+        cache,_=store.get(f'collector/chips/model/{stock["code"]}.json')
     previous_slot=ctx.get('previous_slot')
     if previous_slot:
         previous,_=store.get(f'data/chips/daily/{previous_slot}/{stock["code"]}.json')
-        cached=None
+        cached=cache
         listing_changed=previous is not None and previous.get('listing_context',{'listed':None,'evidence':None})!=listing_context(stock)
         if previous and listing_changed:
-            cached,_=store.get(f'collector/chips/model/{stock["code"]}.json')
             valid_screen_cache=(cached and cached.get('_source_history')
                 and cached.get('_source_bundle_sha256')==previous.get('source',{}).get('sha256')
                 and cached.get('_history_adapter_sha256')==ctx.get('execution_identity',{}).get('history_adapter_sha256'))
@@ -634,7 +706,6 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
             and compatible_suspension_evidence(previous,ctx.get('execution_identity',{}))
             and compatible_ready_model(previous,ctx.get('execution_identity',{}))):
             cached=preserve_archive(previous,cached)
-            if cached is None:cached,_=store.get(f'collector/chips/model/{stock["code"]}.json')
             if (cached and cached.get('_source_history')
                 and cached.get('_history_adapter_sha256')==ctx.get('execution_identity',{}).get('history_adapter_sha256')
                 and cached.get('_source_bundle_sha256')==previous.get('source',{}).get('sha256')):
@@ -646,57 +717,53 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
                 previous.update(dataset_id=dataset,recorded_at=now(),reused_from_generation=previous_slot,
                     calculation_execution_identity=previous.get('calculation_execution_identity',previous['execution_identity']),
                     execution_identity=ctx.get('execution_identity'),screening_row=row,listing_context=listing_context(stock))
-                publish(previous)
-                return row
+                return publish(previous)
     transient=False
+    updated_model=None
     try:
-        cache_key=f'collector/chips/model/{stock["code"]}.json'
-        cache,cache_etag=store.get(cache_key)
         adapter_hash=ctx.get('execution_identity',{}).get('history_adapter_sha256')
         valid_history_cache=cache if cache and adapter_hash and cache.get('_history_adapter_sha256')==adapter_hash else None
         raw_key=f'collector/chips/raw/{dataset}/{stock["code"]}.json'
-        saved,_=store.get(raw_key)
-        same_session_cache=False
+        saved=None if fresh else store.get(raw_key)[0]
         final_quote=state.get('actual_limits',{}).get(as_of,{}).get(stock['code'],{})
         previous_session_cache=(valid_history_cache and final_quote.get('daily_line')
             and valid_history_cache.get('last_date')==days[-2])
+        cached_input=None
+        base=None
         if (saved is None and valid_history_cache
             and (valid_history_cache.get('_calculated_as_of')==as_of or valid_history_cache.get('last_date')==as_of or previous_session_cache)):
             cached_key=valid_history_cache.get('_source_raw_key','')
             if cached_key.startswith('collector/chips/raw/'):
-                cached_raw,_=store.get(cached_key)
-                if cached_raw:
-                    if cached_raw['receipt']['sha256']!=valid_history_cache.get('_source_bundle_sha256'):
-                        raise ValueError('SAME_SESSION_CACHE_SOURCE_HASH_MISMATCH')
-                    saved=deepcopy(cached_raw);saved['receipt']['same_session_cached_raw_key']=cached_key
-                    if previous_session_cache:saved['receipt']['previous_session_cached_prefix_date']=days[-2]
-                    same_session_cache=True
-        if saved:
-            receipt=saved['receipt'];raw=base64.b64decode(saved['raw_base64'],validate=True)
-            if hashlib.sha256(raw).hexdigest()!=receipt['sha256']: raise ValueError('RAW_HASH_MISMATCH')
-            original_raw=raw
-            original_raw_key=cached_key if same_session_cache else raw_key
-            raw,receipt=overlay_quote_with_saved_status(raw,receipt,stock,as_of,state.get('actual_limits',{}).get(as_of,{}).get(stock['code']),require_final_quote=bool(ctx.get('require_current_final_quote')))
-            if raw!=original_raw:
-                receipt['original_history_raw_key']=original_raw_key
-                raw_key=f'collector/chips/raw/{dataset}/{stock["code"]}-current-quote.json'
-                existing,_=store.get(raw_key)
-                if existing and existing['receipt']['sha256']!=receipt['sha256']:raise ValueError('IMMUTABLE_QUOTE_OVERLAY_CONFLICT')
-                if existing is None:
-                    own();store.put(raw_key,{'receipt':receipt,'raw_base64':base64.b64encode(raw).decode()},new=True,compressed=True)
-            elif same_session_cache:
-                own();store.put(raw_key,saved,new=True,compressed=True)
+                cached_input=read_cached(store,cached_key,stock['code'],valid_history_cache,previous_session_cache)
+        if saved is not None:
+            receipt=saved['receipt']
+            raw=archive_bytes(saved,stock['code'],receipt['sha256'],lambda k:store.get(k)[0])
+        elif cached_input:
+            raw,receipt,anchor=cached_input
+            raw_key=cached_key
+            receipt['same_session_cached_raw_key']=cached_key
+            if previous_session_cache:receipt['previous_session_cached_prefix_date']=days[-2]
+            if receipt.get('archive_base_raw_key'):base=anchor
         else:
             _,receipt,raw=source.history(stock,as_of,cached=valid_history_cache) if valid_history_cache and valid_history_cache.get('_source_history') else source.history(stock,as_of)
             rejected=preserve_rejected(receipt.pop('_rejected_sources',[]))
             if rejected:receipt['rejected_sources']=rejected
-            own();store.put(raw_key,{'receipt':receipt,'raw_base64':base64.b64encode(raw).decode()},new=True,compressed=True)
-            original_raw=raw;original_raw_key=raw_key
-            raw,receipt=overlay_quote_with_saved_status(raw,receipt,stock,as_of,state.get('actual_limits',{}).get(as_of,{}).get(stock['code']),require_final_quote=bool(ctx.get('require_current_final_quote')))
-            if raw!=original_raw:
-                receipt['original_history_raw_key']=original_raw_key
-                raw_key=f'collector/chips/raw/{dataset}/{stock["code"]}-current-quote.json'
-                own();store.put(raw_key,{'receipt':receipt,'raw_base64':base64.b64encode(raw).decode()},new=True,compressed=True)
+            own()
+            put_immutable(store,raw_key,{'receipt':receipt,'raw_base64':base64.b64encode(raw).decode()},'IMMUTABLE_RAW_CONFLICT')
+        original_raw=raw
+        raw,receipt=overlay_quote_with_saved_status(raw,receipt,stock,as_of,final_quote or None,
+            require_final_quote=bool(ctx.get('require_current_final_quote')))
+        if raw!=original_raw:
+            receipt['original_history_raw_key']=raw_key
+            raw_key=f'collector/chips/raw/{dataset}/{stock["code"]}-current-quote.json'
+            if cached_input and previous_session_cache:
+                wrapper,base=appended_archive(original_raw,raw,receipt,anchor)
+            else:
+                receipt.pop('archive_base_raw_key',None)
+                wrapper={'receipt':receipt,'raw_base64':base64.b64encode(raw).decode()}
+                base=None
+            own()
+            put_immutable(store,raw_key,wrapper,'IMMUTABLE_QUOTE_OVERLAY_CONFLICT')
         model_hash=ctx.get('execution_identity',{}).get('model_implementation_sha256')
         model_cache=valid_history_cache if valid_history_cache and model_hash and valid_history_cache.get('_model_code_sha256')==model_hash else None
         if hashlib.sha256(raw).hexdigest()!=receipt['sha256'] or json.loads(raw)['data']['code']!=stock['code']:
@@ -725,6 +792,7 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
                         bundles.append(prior)
                         repaired_raw,repaired_receipt=overlay_saved_suspension(raw,receipt,stock,as_of,bundles)
                 if repaired_raw!=raw:
+                    repaired_receipt.pop('archive_base_raw_key',None)
                     repaired_receipt['official_no_trade_private_input_keys']=suspension_input_keys
                     repaired_key=f'collector/chips/raw/{dataset}/{stock["code"]}-{repaired_receipt["sha256"][:16]}.json'
                     wrapper={'receipt':repaired_receipt,'raw_base64':base64.b64encode(repaired_raw).decode()}
@@ -734,7 +802,7 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
                     elif existing!=wrapper:raise _ArchiveConflict('IMMUTABLE_SUSPENSION_OVERLAY_CONFLICT')
                     row,value=frame(stock,repaired_raw,repaired_receipt,days,state['pools'],dataset,
                         state.get('actual_limits'),model_cache,references,state.get('closing_pools'))
-                    raw,receipt,raw_key=repaired_raw,repaired_receipt,repaired_key
+                    raw,receipt,raw_key,base=repaired_raw,repaired_receipt,repaired_key,None
                     repaired=json.loads(raw)
                     row.update(evaluate({**stock,'reference_close_verified':receipt.get('provider')!='THS_UNADJUSTED',
                         'confirmed_no_trade_sessions':repaired.get('confirmed_no_trade_sessions',[])},
@@ -767,6 +835,7 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
                 if alternate_row['chip_status']=='READY':
                     final_wrapper=deepcopy(alternate) if alternate else {
                         'receipt':deepcopy(alternate_receipt),'raw_base64':base64.b64encode(alternate_raw).decode()}
+                    base=None
                     alternate_receipt['prior_source_raw_key']=raw_key
                     alternate_receipt['fallback_reason']='PRIOR_PROVIDER_MISSING_REQUESTED_SESSIONS;EXPLICIT_TRADE_STATUS_REQUIRED'
                     row,value,receipt,raw,raw_key=alternate_row,alternate_value,alternate_receipt,alternate_raw,alternate_key
@@ -789,8 +858,7 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
                 except (KeyError,TypeError,ValueError):valid=False
                 if not valid:raise _ArchiveConflict('IMMUTABLE_SOURCE_ARCHIVE_ALIAS_CONFLICT')
             raw_key=alias
-        receipt={**receipt,'same_session_cached_raw_key':
-            original_raw_key if same_session_cache and raw==original_raw else raw_key}
+        receipt={**receipt,'same_session_cached_raw_key':raw_key}
         value['source']=receipt
         next_state=value.pop('_model_state',None)
         if next_state:
@@ -798,8 +866,8 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
                 _source_bundle_sha256=receipt['sha256'],_source_raw_key=raw_key,_model_code_sha256=model_hash,_history_adapter_sha256=adapter_hash,
                 _confirmed_no_trade_sessions=json.loads(raw).get('confirmed_no_trade_sessions',[]),_calculated_as_of=as_of)
         if next_state and (not cache or next_state['last_date']>=cache['last_date']):
-            own()
-            store.put(cache_key,next_state,match=cache_etag,new=cache_etag is None,compressed=True)
+            bind_cache(next_state,raw,receipt,base)
+            updated_model=next_state
     except _ArchiveConflict:
         raise
     except Exception as e:
@@ -838,9 +906,8 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
     value['execution_identity']=ctx.get('execution_identity')
     value['screening_row']=row
     if defer_missing and row.get('chip_status')=='MISSING' and transient:
-        return row
-    publish(value)
-    return row
+        return row,None,None
+    return publish(value,updated_model)
 
 _WORKER=None
 
@@ -849,8 +916,8 @@ def _initialize_worker(bucket,region,ctx):
     import atexit
     source=Source();_WORKER=(Storage(bucket,region),source,ctx);atexit.register(source.close)
 
-def _worker_stock(stock,defer_missing=False):
-    return _calculate(_WORKER[0],_WORKER[1],stock,_WORKER[2],defer_missing=defer_missing)
+def _worker_stock(stock,cache,defer_missing,retrying):
+    return _calculate_stock(_WORKER[0],_WORKER[1],stock,_WORKER[2],cache,defer_missing,retrying)
 
 def target_day(explicit=None):
     cn=datetime.now(timezone(timedelta(hours=8)))
@@ -868,7 +935,7 @@ def operational_complete(rows):
         for r in rows)
 
 
-def run(store,*,as_of,max_minutes=285,workers=4):
+def run(store,*,as_of,max_minutes=285,workers=4,local_chips_dir=None):
     started=time.monotonic();deadline=started+max_minutes*60;owner=uuid.uuid4().hex
     lease,etag=store.get('collector/chips/lease.json')
     if lease and lease.get('expires',0)>time.time(): return {'outcome':'LEASE_HELD','as_of':as_of}
@@ -901,7 +968,9 @@ def run(store,*,as_of,max_minutes=285,workers=4):
             # every afternoon. Subsequent sessions reuse its exact model states.
             as_of=state['as_of']
         if state and state['as_of']>as_of: raise ValueError('WOULD_REPLACE_NEWER_BATCH')
+        resume_dataset=None
         if state and state['as_of']==as_of:
+            resume_dataset=state['dataset_id']
             state,state_etag=resume_quote_inputs(store,source,state,state_etag)
         if not state or state['as_of']!=as_of:
             from .listing import verified_current
@@ -974,10 +1043,9 @@ def run(store,*,as_of,max_minutes=285,workers=4):
             elif current and current['as_of']==as_of:state['previous_slot']=current['active_slot']
             state_etag=store.put('collector/chips/state.json',state,match=state_etag,new=state_etag is None,compressed=True)
         dataset=state['dataset_id'];slot=state['active_slot'];days=state['days'];done=state['rows']
+        records=state.setdefault('frame_records',{})
         def assert_owned():
-            lease_now,_=store.get('collector/chips/lease.json')
-            if not lease_now or lease_now['owner']!=owner or lease_now['expires']<=time.time():
-                raise RuntimeError('CHIP_WRITER_LEASE_LOST')
+            _owned(store,owner)
         saved_count=len(done)
         def renew_lease():
             nonlocal lease_etag,lease_expires
@@ -1010,14 +1078,14 @@ def run(store,*,as_of,max_minutes=285,workers=4):
              'pools':state['pools'],'actual_limits':state.get('actual_limits',{}),'historical_references':state.get('historical_references',{}),
              'closing_pools':state.get('closing_pools',{}),'execution_identity':identity,
              'require_current_final_quote':state.get('require_current_final_quote',as_of==target_day()),
-             'previous_slot':state.get('previous_slot')}
+             'previous_slot':state.get('previous_slot'),'fresh':dataset!=resume_dataset,'local_chips_dir':local_chips_dir}
         cloud=isinstance(store,Storage)
         executor=concurrent.futures.ProcessPoolExecutor(max_workers=workers,initializer=_initialize_worker,initargs=(store.bucket,store.region,ctx)) if cloud else concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         with executor as pool:
             lease_at=state_at=time.monotonic()
-            def process_batch(batch,*,defer_missing):
+            def process_shard(batch,shard,recent_source_failures,*,defer_missing,retrying):
                 nonlocal lease_at,state_at
-                active={};iterator=iter(batch);recent_source_failures=[];deferred=[]
+                active={};iterator=iter(batch);deferred=[]
                 def fill():
                     while len(active)<workers and time.monotonic()<deadline-90:
                         try: stock=next(iterator)
@@ -1029,21 +1097,26 @@ def run(store,*,as_of,max_minutes=285,workers=4):
                         # raw prefixes without another public history request. Each
                         # worker still rate-limits any exceptional source fallback.
                         if cloud and not ctx.get('previous_slot') and not ctx['actual_limits'].get(as_of,{}).get(stock['code'],{}).get('daily_line'):time.sleep(.8)
-                        future=pool.submit(_worker_stock,stock,defer_missing) if cloud else pool.submit(_calculate,store,source,stock,ctx,defer_missing=defer_missing)
+                        cache=shard.models.get(stock['code'])
+                        future=(pool.submit(_worker_stock,stock,cache,defer_missing,retrying) if cloud else
+                            pool.submit(_calculate_stock,store,source,stock,ctx,cache,defer_missing,retrying))
                         active[future]=stock['code']
                 fill()
                 while active:
                     finished,_=concurrent.futures.wait(active,timeout=30,return_when=concurrent.futures.FIRST_COMPLETED)
                     for future in finished:
-                        code=active.pop(future);row=future.result()
+                        code=active.pop(future);row,model,record=future.result()
                         transport_failed=(row['chip_status']=='MISSING' and
                             any(x=='SOURCE_OR_MODEL_ERROR:'+kind for x in row['reasons'] for kind in TRANSPORT_ERRORS))
                         if defer_missing and transport_failed:
                             deferred.append(stock_by_code[code])
                         else:
+                            if record is None:raise RuntimeError('MISSING_COMMITTED_FRAME')
+                            shard.update(code,model)
                             done[code]=row
+                            records[code]=record
                         recent_source_failures.append((row['market'],transport_failed))
-                        recent_source_failures=recent_source_failures[-20:]
+                        del recent_source_failures[:-20]
                     now_mono=time.monotonic()
                     if (len(done)-saved_count>=CHECKPOINT_STOCK_INTERVAL
                         or (len(done)>saved_count and now_mono-state_at>=CHECKPOINT_SECONDS)):
@@ -1055,19 +1128,30 @@ def run(store,*,as_of,max_minutes=285,workers=4):
                     if (len(recent_source_failures)==20 and all(failed for _,failed in recent_source_failures)
                         and len({market for market,_ in recent_source_failures})>=2):
                         state['retry_failed']=True
+                        shard.flush(assert_owned)
                         checkpoint(force_state=True);save_status('SOURCE_UNAVAILABLE')
                         raise RuntimeError('SOURCE_UNAVAILABLE_STOPPED_AFTER_BOUNDED_PROBE')
                     fill()
+                return deferred
+            def process_batch(batch,*,defer_missing,retrying=False):
+                deferred=[];recent_source_failures=[]
+                for number,members in grouped(batch,lambda stock:stock['code']):
+                    if time.monotonic()>=deadline-90:break
+                    shard=ModelShard(store,number)
+                    deferred.extend(process_shard(members,shard,recent_source_failures,
+                                                  defer_missing=defer_missing,retrying=retrying))
+                    shard.flush(assert_owned)
                 return deferred
             deferred=process_batch(pending,defer_missing=True)
             for attempt in range(2):
                 if not deferred or time.monotonic()>=deadline-90:
                     break
                 allow_defer=(attempt==0 and len(deferred)<=200 and time.monotonic()<deadline-180)
-                deferred=process_batch(deferred,defer_missing=allow_defer)
+                deferred=process_batch(deferred,defer_missing=allow_defer,retrying=True)
         checkpoint()
         if len(done)!=len(state['stocks']):
             save_status('PAUSED_BUDGET');return {'outcome':'CHECKPOINT_SAVED','as_of':as_of,'scanned':len(done),'total':len(state['stocks'])}
+        if records.keys()!=done.keys():raise RuntimeError('INCOMPLETE_FRAME_LINEAGE')
         rows=sorted(done.values(),key=lambda r:r['security_id']);counts=Counter(r['prefilter_status'] for r in rows)
         ready=sum(r['chip_status']=='READY' for r in rows)
         final_counts=Counter(r['screen_status'] for r in rows)
@@ -1118,6 +1202,11 @@ def run(store,*,as_of,max_minutes=285,workers=4):
         if existing_golden is None:
             assert_owned();store.put(golden_key,golden,new=True,compressed=True)
         elif existing_golden!=golden:raise RuntimeError('IMMUTABLE_GOLDEN_CONFLICT')
+        lineage=raw_lineage(dataset,records)
+        manifest['raw_lineage_sha256']=lineage['sha256']
+        manifest['frame_index_sha256']=seal_frames(local_chips_dir,dataset,{c:r['sha256'] for c,r in records.items()})
+        assert_owned()
+        put_immutable(store,f'data/chips/daily/{slot}/raw-lineage.json',lineage,'IMMUTABLE_RAW_LINEAGE_CONFLICT')
         assert_owned()
         store.put('data/chips/daily/manifest.json',manifest,match=current_etag,new=current_etag is None)
         save_status('COMMITTED')
@@ -1130,13 +1219,13 @@ def run(store,*,as_of,max_minutes=285,workers=4):
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--bucket',required=True);p.add_argument('--region',default='us-east-1')
-    p.add_argument('--as-of');p.add_argument('--max-minutes',type=int,default=285);a=p.parse_args()
+    p.add_argument('--local-chips-dir',type=Path);p.add_argument('--as-of');p.add_argument('--max-minutes',type=int,default=285);a=p.parse_args()
     if not 2<=a.max_minutes<=285: p.error('max-minutes must be 2..285')
     store=Storage(a.bucket,a.region);target=target_day(a.as_of);started=time.monotonic()
-    value=run(store,as_of=target,max_minutes=a.max_minutes)
+    value=run(store,as_of=target,max_minutes=a.max_minutes,local_chips_dir=a.local_chips_dir)
     remaining=int((a.max_minutes*60-(time.monotonic()-started))/60)
     if value.get('outcome')=='COMMITTED' and value['as_of']<target and remaining>=3:
-        value=run(store,as_of=target,max_minutes=remaining)
+        value=run(store,as_of=target,max_minutes=remaining,local_chips_dir=a.local_chips_dir)
     if os.environ.get('GITHUB_OUTPUT') and value.get('outcome')=='COMMITTED' and value['as_of']==target:
         with Path(os.environ['GITHUB_OUTPUT']).open('a',encoding='utf-8') as output:
             output.write('published=true\n')

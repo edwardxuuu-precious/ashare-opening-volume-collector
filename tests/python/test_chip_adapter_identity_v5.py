@@ -1,5 +1,6 @@
 """ALL_VALUES_INVENTED: incompatible normalized prefixes must not be reused."""
 import hashlib,json,time,unittest
+from backend.chips.model_shards import shard_key
 from backend.chips.runner import _calculate,implementation_identity
 from backend.chips.calendar import last_ten
 from test_chip_daily_v1 import Memory
@@ -20,5 +21,6 @@ class AdapterV5(unittest.TestCase):
             'as_of':'2026-10-16','owner':owner,'pools':{},'actual_limits':{},'execution_identity':identity}
         result=_calculate(store,Source(),{'code':'000001','name':'INVENTED'},ctx)
         self.assertEqual(result['chip_status'],'READY')
-        cache=store.get('collector/chips/model/000001.json')[0]
+        cache=store.get(shard_key('000001'))[0]['models']['000001']
+        self.assertEqual(store.get('collector/chips/model/000001.json')[0]['_history_adapter_sha256'],'OLD_INVENTED_ADAPTER')
         self.assertEqual(cache['_history_adapter_sha256'],identity['history_adapter_sha256'])

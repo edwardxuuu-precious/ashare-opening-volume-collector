@@ -13,6 +13,7 @@ ROOT=Path(__file__).resolve().parents[1];sys.path[:0]=[str(ROOT),str(ROOT/'tooli
 from aws_stock import verify_account
 from github_stock import request
 from backend.chips.runner import Storage,encoded
+from backend.chips.model_shards import ModelShard,shard_id
 from backend.chips.calendar import last_ten
 from backend.chips.limit_reference import prepared,closing_pool,corroborate_quantity
 from backend.chips.screen import prefilter
@@ -58,11 +59,14 @@ def main():
         files=sorted((ROOT/'var/chip-limit-evidence/corroboration'/a.as_of).glob('??????.json'))
         if not 1<=len(files)<=100:raise ValueError('Corroboration repair input bound exceeded')
         stocks={s['code']:s for s in state['stocks']};checks={}
-        for file in files:
+        shard=None
+        for file in sorted(files,key=lambda f:shard_id(f.stem)):
             code=file.stem;bundle=json.loads(file.read_text(encoding='utf-8'))
             secondary=prepared(bundle,code,days)
             if secondary['provider']!='SOHU_REPORTED_DAILY_CHANGE' or code not in refs:raise ValueError('Unexpected corroboration source')
-            cache,_=store.get(f'collector/chips/model/{code}.json')
+            if shard is None or shard.number!=shard_id(code):
+                shard=ModelShard(store,shard_id(code))
+            cache=shard.get(code)
             published,_=store.get(f'data/chips/daily/{a.dataset}/{code}.json')
             # Earlier valid model caches have last_date, before the explicit
             # calculated-session field was introduced. Never override an
@@ -74,7 +78,7 @@ def main():
                 or published.get('execution_identity')!=state['execution_identity']
                 or cache.get('_source_bundle_sha256')!=published.get('source',{}).get('sha256')
                 or cache.get('_history_adapter_sha256')!=state['execution_identity']['history_adapter_sha256']
-                or cache.get('_model_code_sha256')!=state['execution_identity']['files']['model.py']):
+                or cache.get('_model_code_sha256')!=state['execution_identity'].get('model_implementation_sha256',state['execution_identity']['files']['model.py'])):
                 raise ValueError('Matching published source, model and adapter identities are required')
             reference=corroborate_quantity(refs[code],secondary,cache['_source_history'])
             row=prefilter({**stocks[code],'reference_close_verified':cache['_source_provider']!='THS_UNADJUSTED',

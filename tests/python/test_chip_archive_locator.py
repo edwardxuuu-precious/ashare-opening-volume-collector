@@ -8,6 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from backend.chips.model_shards import shard_key
 from backend.chips.calendar import last_ten
 from backend.chips.history import load_archive, load_history
 from backend.chips.runner import _calculate, implementation_identity
@@ -100,6 +101,9 @@ class ArchiveLocator(unittest.TestCase):
                                                 'reference_close': price, 'upper_limit': '15.95'}}}
         self.assertEqual(_calculate(self.store, Source(), STOCK, ctx)['chip_status'], 'READY')
         if legacy:
+            # Simulate a pre-migration publication with only a one-stock cache.
+            model = self.store.data.pop(shard_key(CODE))['models'][CODE]
+            self.store.put(f'collector/chips/model/{CODE}.json', model)
             key = f'data/chips/daily/{FIRST}/{CODE}.json'
             previous, etag = self.store.get(key)
             prefix_key = f'collector/chips/raw/aaaaaaaaaaaaaaaa/{CODE}.json'
@@ -150,7 +154,8 @@ class ArchiveLocator(unittest.TestCase):
         self.store.reads.clear()
         _calculate(self.store, NoSource(), STOCK, {**ctx, 'slot': SECOND, 'dataset': SECOND, 'previous_slot': FIRST})
         self.assertEqual(self.store.reads.count(raw_key), 1)
-        self.assertEqual(self.store.reads.count(f'collector/chips/model/{CODE}.json'), 1)
+        self.assertEqual(self.store.reads.count(shard_key(CODE)), 1)
+        self.assertNotIn(f'collector/chips/model/{CODE}.json', self.store.reads)
         self.assertEqual(self.published(SECOND)['source']['same_session_cached_raw_key'], raw_key)
 
     def test_unbound_cache_cannot_repair_legacy_prefix_or_request_a_source(self):

@@ -26,7 +26,13 @@ def permits(text, *, event='workflow_run', branch='main', repository=REPO, disab
         'github.event.workflow_run.conclusion': conclusion,
         **{'vars.' + variable: disabled for variable in WORKFLOWS.values()},
     }
-    expression = re.sub(r'\b(?:github|vars|inputs)\.[\w.]+', lambda match: repr(values[match[0]]), expression)
+    return evaluate_condition(expression, values)
+
+
+def evaluate_condition(expression, values, *, cancelled=False):
+    expression = expression.strip().removeprefix('${{').removesuffix('}}')
+    expression = expression.replace('!cancelled()', repr(not cancelled))
+    expression = re.sub(r'\b(?:github|vars|inputs|steps|needs)\.[\w.]+', lambda match: repr(values[match[0]]), expression)
     node = ast.parse(' '.join(expression.replace('&&', ' and ').replace('||', ' or ').split()), mode='eval')
 
     def evaluate(node):
@@ -68,15 +74,35 @@ class DailyWorkflowTriggers(unittest.TestCase):
         tail = ' '.join(steps['concentration']['if'].split())
         self.assertIn("(inputs.mode == 'derive' || (github.event_name == 'workflow_dispatch' && "
                       "inputs.automatic_origin == '') || steps.followup.outputs.concentration_due == 'true')", tail)
-        for filename, switch in WORKFLOWS.items():
-            if filename == 'chips.yml':
-                continue
-            job = jobs[Path(filename).stem]
-            self.assertEqual(job['needs'], 'chips')
-            self.assertEqual(job['if'], "needs.chips.result == 'success' && needs.chips.outputs.published == 'true' "
-                             f"&& vars.{switch} != 'true'")
-            self.assertEqual(job['uses'], './.github/workflows/' + filename)
-            self.assertEqual(job['permissions'], {'contents': 'read', 'id-token': 'write'})
+        self.assertEqual(set(jobs), {'chips', 'golden'})
+        golden = jobs['golden']
+        self.assertEqual(golden['needs'], 'chips')
+        self.assertEqual(golden['uses'], './.github/workflows/golden.yml')
+        self.assertEqual(golden['permissions'], {'contents': 'read', 'id-token': 'write'})
+        for source, concentration, publication, cancelled, eligible in (
+            ('success', 'success', 'true', False, True),
+            ('success', 'success', '', False, False),
+            ('skipped', 'success', '', False, False),
+            ('failure', 'success', 'true', False, False),
+            ('success', 'failure', 'true', False, False),
+            ('success', 'success', 'true', True, False),
+        ):
+            values = {'steps.source.outcome': source, 'steps.concentration.outcome': concentration,
+                      'steps.source.outputs.published': publication}
+            ready = evaluate_condition(chips['outputs']['source_complete'], values)
+            values.update({'needs.chips.outputs.source_complete': str(ready).lower(),
+                           'needs.chips.outputs.published': publication})
+            for filename in ('golden-projection.yml', 'trend-volume.yml', 'golden.yml'):
+                step = golden if filename == 'golden.yml' else steps[Path(filename).stem.replace('-', '_')]
+                # Explicit status check prevents GitHub's implicit success()
+                # from suppressing siblings after a downstream reader failure.
+                self.assertIn('!cancelled()', step['if'])
+                for disabled in ('', 'true'):
+                    with self.subTest(filename=filename, source=source, concentration=concentration,
+                                      published=publication, cancelled=cancelled, disabled=disabled):
+                        env = {**values, 'vars.' + WORKFLOWS[filename]: disabled}
+                        self.assertEqual(evaluate_condition(step['if'], env, cancelled=cancelled),
+                                         eligible and disabled != 'true')
 
     def test_automatic_events_keep_stop_branch_and_repository_boundaries(self):
         for filename in WORKFLOWS:
@@ -107,6 +133,7 @@ class DailyWorkflowTriggers(unittest.TestCase):
                         self.assertIn(f"cron: '{cron}'", text)
                 else:
                     self.assertIn("cron: '40 13,18 * * 1-5'", text)
+                    self.assertNotIn('--local-chips-dir', text)
 
 
 if __name__ == '__main__':

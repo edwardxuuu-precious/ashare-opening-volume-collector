@@ -31,6 +31,10 @@ def frame(gen=A, **values):
                 security_id=CODE, chip_status='READY', **values)
 
 
+def sha(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
 class MemoryS3:
     """Implements delimiter + paginated LIST, conditional reads and current-key deletes."""
     def __init__(self):
@@ -179,9 +183,9 @@ class DatasetGC(unittest.TestCase):
         save(path(gc.CHIPS, A), frame(reused_from_generation=B, source={
             'same_session_cached_raw_key': path(gc.RAW, C, '000001-aaaaaaaaaaaaaaaa.json'),
             'original_history_raw_key': path(gc.RAW, D),
-            'prior_source_raw_key': path(gc.RAW, E)}), compress=True)
+            'prior_source_raw_key': path(gc.RAW, E), 'archive_base_raw_key': path(gc.RAW, H)}), compress=True)
         save(gc.MODEL + CODE + '.json', dict(security_id=CODE, _source_raw_key=path(gc.RAW, F)), compress=True)
-        for gen in (A, B, C, D, E, F, G):
+        for gen in (A, B, C, D, E, F, G, H):
             save(path(gc.RAW, gen))
             save(path(gc.RAW, gen, '000001-current-quote.json'))
         save(path(gc.RAW, C, '000001-aaaaaaaaaaaaaaaa.json'))
@@ -190,6 +194,137 @@ class DatasetGC(unittest.TestCase):
         self.assertEqual(plan.stats['model_GET'], 1)
         self.assertEqual(plan.stats['frame_GET'], 1)
         self.assertFalse(any(k.startswith(gc.RAW) for k in self.s3.reads))
+
+    def test_only_known_detail_bundles_and_lineage_are_generation_members(self):
+        for prefix in (gc.TREND, gc.PROJECTION):
+            for number in range(32):
+                self.s3.save(path(prefix, B, f'bundle-{number:02d}.json'))
+            for name in ('bundle-32.json', 'bundle-000.json', 'bundle-0.json', 'extra/bundle-31.json'):
+                self.assertFalse(gc.LAYOUT[prefix].fullmatch(name))
+            name = 'screening.json' if prefix == gc.TREND else 'manifest.json'
+            self.s3.save(path(prefix, C, name), dict(dataset_id=C, source_dataset_id=A))
+            self.s3.save(path(prefix, C, 'bundle-32.json'))
+        self.s3.save(path(gc.CHIPS, B, 'raw-lineage.json'))
+        plan = self.plan()
+        for prefix in (gc.TREND, gc.PROJECTION, gc.CHIPS):
+            self.assertEqual(plan.summary()['prefixes'][prefix]['reclaimable']['ids'], [B])
+        for prefix in (gc.TREND, gc.PROJECTION):
+            self.assertIn('unknown layout', plan.reasons[prefix, C])
+
+    def lineage(self, gen, **changes):
+        frames = sorted([key.rsplit('/', 1)[-1][:6], item['ETag']] for key, (_, item) in self.s3.files.items()
+                        if key.startswith(f'{gc.CHIPS}{gen}/') and gc.STOCK.fullmatch(key.rsplit('/', 1)[-1]))
+        doc = dict(schema='stock.chips.raw-lineage.v1', dataset_id=gen, frames_sha256=sha(frames),
+                   raw_generations=[gen], raw_keys=[])
+        doc.update(changes)
+        doc['sha256'] = sha(doc)
+        self.s3.save(path(gc.CHIPS, gen, 'raw-lineage.json'), doc, compress=True)
+        if gen == A:
+            key = gc.CHIPS + 'manifest.json'
+            self.s3.save(key, {**json.loads(self.s3.files[key][0]), 'raw_lineage_sha256': doc['sha256']})
+        return doc
+
+    def test_immutable_frame_index_avoids_stock_reads_and_keeps_legacy_fallback(self):
+        repair = gc.RAW + 'repair-2026-12-25/000001-aaaaaaaaaaaaaaaa.json'
+        self.s3.save(repair)
+        self.s3.save(path(gc.CHIPS, A), frame(source={'archive_base_raw_key': path(gc.RAW, D),
+                                                     'same_session_cached_raw_key': repair}))
+        self.s3.save(path(gc.CHIPS, A, '000002.json'), {**frame(), 'security_id': '000002'})
+        self.lineage(A, raw_generations=[A, D], raw_keys=[repair])
+        self.s3.save(gc.STATE, dict(dataset_id=B, active_slot=B, previous_slot=C, rows={}))
+        self.s3.save(path(gc.CHIPS, B), frame(B, reused_from_generation=E))
+        self.lineage(B, raw_generations=[B, E])
+        self.s3.save(path(gc.CHIPS, C), frame(C, reused_from_generation=F))
+        for gen in (A, B, C, D, E, F, G):
+            self.s3.save(path(gc.RAW, gen))
+        result = self.run_gc(True)
+        self.assertEqual(result['prefixes'][gc.RAW]['reclaimable']['ids'], [G])
+        self.assertEqual(result['evidence']['lineage_GET'], 2)
+        self.assertEqual(result['evidence']['indexed_frames'], 3)
+        self.assertEqual(result['evidence']['non_generation_raw_keys'], 1)
+        self.assertEqual(result['evidence']['frame_GET'], 1)
+        self.assertEqual([k for k in self.s3.reads if k.startswith(gc.CHIPS)
+                          and gc.STOCK.fullmatch(k.rsplit('/', 1)[-1])], [path(gc.CHIPS, C)])
+        self.assertIn(repair, self.s3.files)
+        self.assertFalse(any(k.startswith(gc.RAW) for k in self.s3.reads))
+
+    def test_runner_lineage_protects_one_hop_base_and_repair_path_without_fetching_frames(self):
+        from backend.chips.runner import frame_record, raw_lineage
+
+        repair = gc.RAW + 'repair-2026-12-25/000001-aaaaaaaaaaaaaaaa.json'
+        stock = frame(source={'same_session_cached_raw_key': path(gc.RAW, A, '000001-current-quote.json'),
+                              'archive_base_raw_key': path(gc.RAW, B), 'original_history_raw_key': repair})
+        key = path(gc.CHIPS, A)
+        self.s3.save(key, stock, compress=True)
+        for raw in (*stock['source'].values(), path(gc.RAW, C)):
+            self.s3.save(raw)
+        index = raw_lineage(A, {CODE: frame_record(stock, self.s3.files[key][1]['ETag'], None)})
+        self.s3.save(path(gc.CHIPS, A, 'raw-lineage.json'), index, compress=True)
+        manifest = gc.CHIPS + 'manifest.json'
+        self.s3.save(manifest, {**json.loads(self.s3.files[manifest][0]), 'raw_lineage_sha256': index['sha256']})
+        plan = self.plan()
+        self.assertEqual(plan.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [C])
+        self.assertEqual(plan.stats['lineage_GET'], 1)
+        self.assertEqual(plan.stats['non_generation_raw_keys'], 1)
+        self.assertNotIn(key, self.s3.reads)
+
+    def test_corrupt_incomplete_or_stale_index_blocks_deletion(self):
+        self.s3.save(path(gc.RAW, B))
+        key = path(gc.CHIPS, A, 'raw-lineage.json')
+        for changes in (dict(schema='unknown'), dict(dataset_id=B), dict(raw_generations=[]),
+                        dict(raw_generations=[A, 'bad']), dict(raw_keys=[path(gc.RAW, B)]),
+                        dict(raw_keys=[gc.RAW + 'repair-2026-12-25/000002.json'])):
+            with self.subTest(changes=changes):
+                self.lineage(A, **changes)
+                with self.assertRaises(gc.Unsafe):
+                    self.run_gc(True)
+        doc = self.lineage(A, raw_generations=[A, B])
+        doc['raw_generations'] = [A]
+        self.s3.save(key, doc)
+        with self.assertRaisesRegex(gc.Unsafe, 'digest'):
+            self.run_gc(True)
+        doc['sha256'] = sha({k: v for k, v in doc.items() if k != 'sha256'})
+        self.s3.save(key, doc)
+        with self.assertRaisesRegex(gc.Unsafe, 'digest'):
+            self.run_gc(True)
+        self.lineage(A)
+        self.s3.save(path(gc.CHIPS, A), frame(reused_from_generation=B), compress=True)
+        with self.assertRaisesRegex(gc.Unsafe, 'frame mismatch'):
+            self.run_gc(True)
+        self.lineage(A)
+        self.s3.save(path(gc.CHIPS, A, '000002.json'), {**frame(), 'security_id': '000002'})
+        with self.assertRaisesRegex(gc.Unsafe, 'frame mismatch'):
+            self.run_gc(True)
+        del self.s3.files[key]
+        with self.assertRaisesRegex(gc.Unsafe, 'missing published index'):
+            self.run_gc(True)
+        self.assertFalse(self.s3.deletes)
+
+    def test_shards_protect_raw_sources_and_participate_in_control_revalidation(self):
+        for gen in (B, C, D, E):
+            self.s3.save(path(gc.RAW, gen))
+        self.s3.save(gc.MODEL + CODE + '.json', dict(security_id=CODE, _source_raw_key=path(gc.RAW, B)))
+        shard = int(hashlib.sha256(CODE.encode()).hexdigest(), 16) % 64
+        key = f'{gc.MODEL_SHARDS}shard-{shard:02d}.json'
+        model = dict(security_id=CODE, _source_raw_key=path(gc.RAW, C), _archive_base_key=path(gc.RAW, D))
+        doc = dict(schema='stock.chips.model-shard.v1', shard=shard, models={CODE: model})
+        self.s3.save(key, doc, compress=True)
+        plan = self.plan()
+        self.assertFalse(plan.changed_controls())
+        self.assertEqual(plan.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [E])
+        self.assertEqual(plan.summary()['prefixes'][gc.MODEL_SHARDS]['protected']['objects'], 1)
+        self.assertEqual(plan.stats['model_shard_GET'], 1)
+        self.assertEqual(self.s3.reads.count(key), 1)
+        self.s3.save(key, dict(doc, models={}))
+        with self.assertRaisesRegex(gc.Unsafe, 'control changed'):
+            plan.delete(Counter())
+        for bad in (dict(doc, shard=(shard+1) % 64), dict(doc, models={CODE: {'security_id': '000002'}}),
+                    dict(doc, models={CODE: dict(model, _source_raw_key=path(gc.RAW, E, '000002.json'))})):
+            with self.subTest(bad=bad):
+                self.s3.save(key, bad)
+                with self.assertRaises(gc.Unsafe):
+                    self.run_gc(True)
+        self.assertFalse(self.s3.deletes)
 
     def test_all_protected_generations_and_independent_publication(self):
         self.publication(C)

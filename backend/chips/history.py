@@ -78,6 +78,41 @@ def archive_keys(frame):
     return list(dict.fromkeys(k for k in candidates if isinstance(k,str) and re.fullmatch(pattern,k)))
 
 
+def archive_bytes(saved, code, expected, read_base):
+    """Decode a full archive or a bounded append against ONE full archive."""
+    def full(wrapper, digest):
+        if not isinstance(wrapper, dict) or 'append_v1' in wrapper:
+            raise ValueError('HISTORY_ARCHIVE_FULL_BASE_REQUIRED')
+        text = wrapper.get('raw_base64', '')
+        if not isinstance(text, str) or len(text) > 3*1024*1024:
+            raise ValueError('HISTORY_RAW_SOURCE_BOUND_EXCEEDED')
+        value = base64.b64decode(text, validate=True)
+        if wrapper.get('receipt', {}).get('sha256') != digest or hashlib.sha256(value).hexdigest() != digest:
+            raise ValueError('HISTORY_RAW_SOURCE_HASH_MISMATCH')
+        return value
+
+    if 'append_v1' not in saved:
+        return full(saved, expected)
+    delta = saved['append_v1']
+    base = saved['receipt'].get('archive_base_raw_key')
+    if (not isinstance(delta, dict) or not {'base_sha256','lines','no_trade','overlay'} <= delta.keys()
+            or not isinstance(delta['no_trade'], list) or not isinstance(delta['overlay'], dict)):
+        raise ValueError('HISTORY_ARCHIVE_APPEND_INVALID')
+    if base not in archive_keys({'security_id': code, 'source': {'same_session_cached_raw_key': base}}):
+        raise ValueError('HISTORY_ARCHIVE_BASE_KEY_INVALID')
+    value = json.loads(full(read_base(base), delta['base_sha256']))
+    lines = delta['lines']
+    if value['data']['code'] != code or not isinstance(lines, list) or not 1 <= len(lines) <= 64:
+        raise ValueError('HISTORY_ARCHIVE_APPEND_INVALID')
+    value['data']['klines'].extend(lines)
+    value['confirmed_no_trade_sessions'] = delta['no_trade']
+    value['current_session_quote_overlay'] = delta['overlay']
+    raw = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()
+    if len(raw) > 3*1024*1024*3//4 or hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError('HISTORY_RAW_SOURCE_HASH_MISMATCH')
+    return raw
+
+
 def load_archive(s3, bucket, frame):
     expected = frame.get('source',{}).get('sha256')
     if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):
@@ -85,21 +120,19 @@ def load_archive(s3, bucket, frame):
     for key in archive_keys(frame):
         try:
             saved = read_json(s3,bucket,key)
+            if saved.get('receipt',{}).get('sha256') != expected:
+                continue
+            if ('append_v1' in saved and saved['receipt'].get('archive_base_raw_key')
+                    != frame['source'].get('archive_base_raw_key')):
+                raise ValueError('HISTORY_ARCHIVE_BASE_KEY_MISMATCH')
+            raw = archive_bytes(saved, frame['security_id'], expected, lambda base: read_json(s3, bucket, base))
+            return raw, key
         except Exception as exc:
             # Without ListBucket, a missing immutable candidate may be 403.
             code = getattr(exc,'response',{}).get('Error',{}).get('Code')
             if code in ('NoSuchKey','AccessDenied','404','403'):
                 continue
             raise
-        if saved.get('receipt',{}).get('sha256') != expected:
-            continue
-        encoded = saved.get('raw_base64','')
-        if not isinstance(encoded,str) or len(encoded) > 3*1024*1024:
-            raise ValueError('HISTORY_RAW_SOURCE_BOUND_EXCEEDED')
-        raw = base64.b64decode(encoded,validate=True)
-        if hashlib.sha256(raw).hexdigest() != expected:
-            raise ValueError('HISTORY_RAW_SOURCE_HASH_MISMATCH')
-        return raw, key
     raise ValueError('HASH_BOUND_HISTORICAL_SOURCE_UNAVAILABLE')
 
 

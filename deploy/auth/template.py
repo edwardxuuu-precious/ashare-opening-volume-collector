@@ -42,6 +42,8 @@ resources = {
              'ExpirationInDays': 7, 'NoncurrentVersionExpiration': {'NoncurrentDays': 7}},
             {'Id': 'stock-chips-old-versions-one-day', 'Status': 'Enabled', 'Prefix': 'collector/chips/',
              'NoncurrentVersionExpiration': {'NoncurrentDays': 1, 'NewerNoncurrentVersions': 3}},
+            {'Id': 'stock-chips-model-shards-old-versions-one-day', 'Status': 'Enabled', 'Prefix': 'collector/chips/model-shards/',
+             'NoncurrentVersionExpiration': {'NoncurrentDays': 1, 'NewerNoncurrentVersions': 3}},
             # A delete marker above a write-once archive doesn't create three
             # newer noncurrent versions. Bound its rollback window explicitly.
             {'Id': 'stock-chips-raw-old-versions-seven-days', 'Status': 'Enabled', 'Prefix': 'collector/chips/raw/',

@@ -2,6 +2,7 @@ import _bootstrap
 """Security boundaries for the cloud gateway, without contacting AWS."""
 import base64
 import gzip
+import io
 import importlib.util
 import json
 import os
@@ -46,6 +47,7 @@ class AuthTests(unittest.TestCase):
     def setUp(self):
         self.auth.cognito.reset_mock(return_value=True, side_effect=True)
         self.auth.s3.reset_mock(return_value=True, side_effect=True)
+        self.auth._detail_store = None
 
     def token(self, **change):
         claims = {'iss': self.auth.ISSUER, 'client_id': self.auth.CLIENT,
@@ -102,6 +104,61 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(result['statusCode'], 200)
         self.assertEqual(result['headers']['cache-control'], 'no-store, private')
         self.auth.s3.get_object.assert_called_once_with(Bucket='private-data', Key='data/manifest.json')
+
+    def test_private_daily_bundles_serve_only_the_requested_member_and_recheck_auth(self):
+        self.auth.cognito.get_user.return_value = {'Username': 'viewer'}
+        dataset = '0123456789abcdef'
+        for service, slot, codes in (
+            ('trend-volume', 26, ('000001', '000002')),
+            ('golden-projection', 26, ('000001', '000002')),
+            ('golden-projection', 3, ('sh000001', '000041')),
+            ('golden-projection', 23, ('sz399006', '000018')),
+        ):
+            with self.subTest(service=service, slot=slot):
+                directory = f'data/{service}/daily/{dataset}/'
+                details = {code: {'schema': f'stock.{service}.daily.stock.v1', 'code': code,
+                                  'dataset_id': dataset, 'row': {'code': code}} for code in codes}
+                raw = gzip.compress(json.dumps({'dataset_id': dataset, 'details': details}).encode())
+                self.auth.s3.get_object.reset_mock()
+                self.auth.s3.get_object.return_value = {'Body': io.BytesIO(raw)}
+                for code in codes:
+                    path = f'/{directory}{code}.json'
+                    result = self.auth.handler(self.event(path, token=self.token()), None)
+                    self.assertEqual(result['statusCode'], 200)
+                    self.assertEqual(json.loads(result['body']), details[code])
+                    self.assertEqual(result['headers']['cache-control'], 'no-store, private')
+                self.assertEqual(self.auth.handler(self.event(path), None)['statusCode'], 401)
+                bundle_key = f'{directory}bundle-{slot:02d}.json'
+                self.assertEqual(self.auth.handler(self.event('/' + bundle_key, token=self.token()), None)['statusCode'], 404)
+                self.auth.s3.get_object.assert_called_once_with(Bucket='private-data', Key=bundle_key)
+
+    def test_bad_daily_bundle_or_member_fails_closed_without_legacy_reads(self):
+        self.auth.cognito.get_user.return_value = {'Username': 'viewer'}
+        dataset = '0123456789abcdef'
+        path = f'/data/trend-volume/daily/{dataset}/000001.json'
+        detail = {'schema': 'stock.trend-volume.daily.stock.v1', 'code': '000001', 'dataset_id': dataset}
+        for data, expected in (
+            (b'{broken', 503),
+            (gzip.compress(b'not a document'), 503),
+            ({'dataset_id': 'wrong', 'details': {'000001': detail}}, 503),
+            ({'dataset_id': dataset, 'details': []}, 503),
+            ({'dataset_id': dataset, 'details': {}}, 404),
+            ({'dataset_id': dataset, 'details': {'000001': dict(detail, code='000002')}}, 503),
+            ({'dataset_id': dataset, 'details': {'000001': dict(detail, dataset_id='wrong')}}, 503),
+            ({'dataset_id': dataset, 'details': {'000001': dict(detail, schema='wrong')}}, 503),
+        ):
+            with self.subTest(data=data):
+                self.auth._detail_store = None
+                self.auth.s3.get_object.reset_mock()
+                raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+                self.auth.s3.get_object.return_value = {'Body': io.BytesIO(raw)}
+                self.assertEqual(self.auth.handler(self.event(path, token=self.token()), None)['statusCode'], expected)
+                self.auth.s3.get_object.assert_called_once()
+        self.auth._detail_store = None
+        self.auth.s3.get_object.reset_mock()
+        self.auth.s3.get_object.side_effect = FakeClientError('SlowDown')
+        self.assertEqual(self.auth.handler(self.event(path, token=self.token()), None)['statusCode'], 503)
+        self.auth.s3.get_object.assert_called_once()
 
     def test_raw_files_and_traversal_are_not_exported(self):
         self.auth.cognito.get_user.return_value = {'Username': 'edward'}

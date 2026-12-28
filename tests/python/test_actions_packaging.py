@@ -47,6 +47,10 @@ backend/chips/display.py
 backend/chips/limit_reference.py
 backend/chips/golden.py
 backend/chips/price_geometry.py
+backend/chips/handoff.py
+backend/chips/model_shards.py
+backend/chips/raw_cache.py
+backend/detail_bundles.py
 backend/chips/history.py
 backend/chips/stability.py
 backend/chips/suspension_evidence.py
@@ -154,7 +158,11 @@ class ActionsPackagingTests(unittest.TestCase):
                               (out/'.github/workflows'/name).read_text())
             chips = (out/'.github/workflows/chips.yml').read_text()
             for name in ('golden.yml', 'golden-projection.yml', 'trend-volume.yml'):
-                self.assertIn('uses: ./.github/workflows/' + name, chips)
+                if name == 'golden.yml':
+                    self.assertIn('uses: ./.github/workflows/' + name, chips)
+                else:
+                    self.assertNotIn('uses: ./.github/workflows/' + name, chips)
+                    self.assertIn('backend.' + Path(name).stem.replace('-', '_') + '.daily', chips)
                 child = (out/'.github/workflows'/name).read_text()
                 self.assertIn('  workflow_call:', child)
                 self.assertNotIn('  workflow_run:', child)

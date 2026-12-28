@@ -2,7 +2,6 @@
 from __future__ import annotations
 import argparse
 from collections import Counter
-import concurrent.futures
 from datetime import datetime, timedelta, timezone
 import gzip
 import io
@@ -14,6 +13,8 @@ import time
 import uuid
 
 from backend.chips.calendar import sessions
+from backend.chips.handoff import local_frames
+from backend.detail_bundles import MAX_BUNDLE_BYTES, MAX_BUNDLE_DECODED, publish_bundles
 from .model import (RULE_ID, PARAMETER_SHA256, CONTRACT_SHA256, ORIGINAL_V3_SHA256,
                     SIGNAL_STATES, classify_frame, digest, encoded, iso_day, parameter_values, unknown_detail)
 
@@ -42,6 +43,8 @@ def implementation_identity():
     root = Path(__file__).parent
     files = {name: digest((root / name).read_text(encoding='utf-8').replace('\r\n', '\n').encode())
              for name in ('types.py', 'frozen_v3.py', 'model.py', 'daily.py')}
+    for name in ('detail_bundles.py', 'chips/handoff.py'):
+        files[name] = digest((root.parent / name).read_bytes().replace(b'\r\n', b'\n'))
     return {'sha256': digest(encoded(files)), 'files': files, 'original_v3_sha256': ORIGINAL_V3_SHA256,
             'parameter_sha256': PARAMETER_SHA256, 'contract_sha256': CONTRACT_SHA256}
 
@@ -95,6 +98,8 @@ class Storage:
                 'ContentType': 'application/json; charset=utf-8', 'CacheControl': 'no-store, private',
                 'ServerSideEncryption': 'AES256'}
         if compressed:
+            if '/bundle-' in key and (len(raw) > MAX_BUNDLE_DECODED or len(args['Body']) > MAX_BUNDLE_BYTES):
+                raise ValueError('DETAIL_BUNDLE_EXCEEDS_READER_BOUND')
             args['ContentEncoding'] = 'gzip'
         if match:
             args['IfMatch'] = match
@@ -109,11 +114,12 @@ class Storage:
                 return self.put(key, value, new=True, compressed=True)
             except ClientError as exc:
                 code = exc.response['Error']['Code']
-                if code not in ('PreconditionFailed', 'ConditionalRequestConflict', 'InternalError'):
+                if code not in ('PreconditionFailed', '412', 'ConditionalRequestConflict', 'InternalError'):
                     raise
                 # A server error may follow a successful write. Verify the
                 # exact key first, then allow one conditional create if absent.
-                existing, etag, _ = self.get(key, max_bytes=6 * 1024 * 1024, max_decoded_bytes=16 * 1024 * 1024)
+                limit = MAX_BUNDLE_BYTES if '/bundle-' in key else 6 * 1024 * 1024
+                existing, etag, _ = self.get(key, max_bytes=limit, max_decoded_bytes=MAX_BUNDLE_DECODED)
                 if code == 'InternalError' and existing is None:
                     if attempt:
                         raise
@@ -188,7 +194,7 @@ def stock_inputs(store, current, source, manifest_sha, identity, schema):
     return stocks, screen_sha, same
 
 
-def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
+def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_chips_dir=None):
     if type(max_seconds) is not int or not 120 <= max_seconds <= 900 or type(workers) is not int or not 1 <= workers <= 16:
         raise ValueError('BOUNDED_RUNTIME_AND_WORKERS_REQUIRED')
     requested = as_of or latest_completed_session()
@@ -206,7 +212,7 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
                            match=lease_etag, new=lease_etag is None)
     current, current_etag = None, None
     manifest, source_dataset, dataset = None, None, None
-    scanned, total, output_rows, input_hashes = 0, 0, [], []
+    scanned, total = 0, 0
 
     def owned():
         value, _, _ = store.get(lease_key)
@@ -249,11 +255,17 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
                     'source_dataset_id': source_dataset, 'universe_total': total, 'source_reads': 0}
         status('RUNNING', '正在按冻结V3筛选最新已发布行情。')
 
-        def calculate(stock):
+        local = local_frames(local_chips_dir, manifest) if local_chips_dir else None
+
+        def calculate(stock, _prior):
             code, name = stock['code'], stock['name']
             source_key = SOURCE_PREFIX + source_dataset + '/' + code + '.json'
             try:
-                value, _, source_sha = store.get(source_key, source=True)
+                cached = local(code) if local else None
+                if cached is not None:
+                    value, source_sha = cached
+                else:
+                    value, _, source_sha = store.get(source_key, source=True)
                 if value is None:
                     detail = unknown_detail(code=code, name=name, as_of=requested, dataset_id=dataset,
                                             source_dataset_id=source_dataset, reason='SOURCE_FRAME_MISSING')
@@ -273,40 +285,20 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
                 source_sha = None
                 detail = unknown_detail(code=code, name=name, as_of=requested, dataset_id=dataset,
                                         source_dataset_id=source_dataset, reason='SOURCE_OBJECT_READ_FAILED')
-            store.put_immutable(PREFIX + dataset + '/' + code + '.json', detail)
-            return detail['row'], {'code': code, 'source_key': source_key, 'source_sha256': source_sha,
-                                   'result_sha256': digest(encoded(detail))}
+            return detail, {'code': code, 'source_key': source_key, 'source_sha256': source_sha,
+                            'result_sha256': digest(encoded(detail))}
 
-        iterator = iter(stocks)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            active = {}
+        def report(count):
+            nonlocal scanned
+            scanned = count
+            status('RUNNING', '正在按冻结V3筛选最新已发布行情。')
+            if progress:
+                progress(json.dumps({'state': 'RUNNING', 'as_of': requested, 'scanned': scanned, 'total': total}), flush=True)
 
-            def fill():
-                while len(active) < workers and time.monotonic() < deadline - 75:
-                    try:
-                        stock = next(iterator)
-                    except StopIteration:
-                        break
-                    active[pool.submit(calculate, stock)] = stock['code']
-
-            fill()
-            saved_at = time.monotonic()
-            while active:
-                finished, _ = concurrent.futures.wait(active, timeout=10, return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in finished:
-                    active.pop(future)
-                    row, audit = future.result()
-                    output_rows.append(row)
-                    input_hashes.append(audit)
-                    scanned += 1
-                if scanned >= 20 and all('SOURCE_OBJECT_READ_FAILED' in row['reasons'] for row in output_rows):
-                    raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_STOPPED')
-                if (finished and scanned % 100 < workers) or time.monotonic() - saved_at >= 30:
-                    status('RUNNING', '正在按冻结V3筛选最新已发布行情。')
-                    if progress:
-                        progress(json.dumps({'state': 'RUNNING', 'as_of': requested, 'scanned': scanned, 'total': total}), flush=True)
-                    saved_at = time.monotonic()
-                fill()
+        output_rows, input_hashes = publish_bundles(
+            store, PREFIX, dataset, stocks, calculate, workers=workers, deadline=deadline - 75,
+            progress=report, read_failure='SOURCE_OBJECT_READ_FAILED')
+        scanned = len(output_rows)
         if scanned != total:
             status('FAILED', '本轮未在时限内完成全名单，未发布部分结果；保留上次完整批次。')
             return {'outcome': 'INCOMPLETE', 'as_of': requested, 'dataset_id': dataset, 'scanned': scanned, 'total': total}
@@ -382,12 +374,14 @@ def main():
     parser.add_argument('--max-seconds', type=int, default=900)
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--max-source-mib', type=int, default=1024)
+    parser.add_argument('--local-chips-dir', type=Path)
     parser.add_argument('--receipt', type=Path)
     args = parser.parse_args()
     if not 32 <= args.max_source_mib <= 2048:
         parser.error('max-source-mib must be 32..2048')
     store = Storage(args.bucket, args.region, args.profile, args.max_source_mib * 1024 * 1024)
-    result = run(store, as_of=args.as_of, max_seconds=args.max_seconds, workers=args.workers)
+    result = run(store, as_of=args.as_of, max_seconds=args.max_seconds, workers=args.workers,
+                 local_chips_dir=args.local_chips_dir)
     if args.receipt:
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         args.receipt.write_bytes(encoded(result))

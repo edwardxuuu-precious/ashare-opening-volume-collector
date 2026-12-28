@@ -2,6 +2,9 @@
 from copy import deepcopy
 import gzip
 import io
+from pathlib import Path
+import tempfile
+from backend.chips.handoff import save_frame, seal_frames
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +46,25 @@ def complete(store):
 
 
 class CompletePublication(unittest.TestCase):
+    def test_only_manifest_verified_local_chips_replace_s3_frame_reads(self):
+        storage = publication.PublicationStorage.__new__(publication.PublicationStorage)
+        storage.deadline = None
+        fixture = PublicationStore()
+        source = fixture.get(runner.MANIFEST)
+        key = f'data/chips/daily/{DATASET}/999990.json'
+        frame = fixture.get(key)
+        with tempfile.TemporaryDirectory() as root, patch.object(publication.Storage, 'get', return_value='S3') as read:
+            hashes = {'999990': save_frame(root, frame)}
+            source['frame_index_sha256'] = seal_frames(root, DATASET, hashes)
+            storage.use_frames(root, source)
+            self.assertEqual(storage.get(key), frame)
+            read.assert_not_called()
+            for other in (key.replace(DATASET, 'f'*16), runner.MANIFEST, key.replace('999990', 'screening')):
+                self.assertEqual(storage.get(other), 'S3')
+            (Path(root) / DATASET / '999990.json').write_bytes(b'{}')
+            self.assertEqual(storage.get(key), 'S3')
+            read.assert_called_with(key)
+
     def test_skipped_guard_reads_only_the_pointer_and_catches_up_missing_or_older_publications(self):
         store = PublicationStore()
         complete(store)
