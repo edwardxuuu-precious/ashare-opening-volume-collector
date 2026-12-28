@@ -1,0 +1,432 @@
+"""Offline S3 inventory, reachability, and destructive-boundary tests."""
+import _bootstrap
+import contextlib
+from collections import Counter
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import io
+import json
+import time
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+from botocore.exceptions import ClientError
+
+from tooling import s3_dataset_gc as gc
+
+
+A, B, C, D, E, F, G, H, I, J = (f'{i:016x}' for i in range(10))
+CODE = '000001'
+OLD = time.time() - 7 * 86400
+
+
+def path(prefix, gen, name='000001.json'):
+    return f'{prefix}{gen}/{name}'
+
+
+def frame(gen=A, **values):
+    return dict(schema='stock.chips.market.stock.v1', dataset_id=gen,
+                security_id=CODE, chip_status='READY', **values)
+
+
+class MemoryS3:
+    """Implements delimiter + paginated LIST, conditional reads and current-key deletes."""
+    def __init__(self):
+        self.files = {}
+        self.reads = []
+        self.deletes = []
+        self.versioning = 'Enabled'
+        self.page_size = 1000
+        self.error = None
+        self.after_delete = None
+
+    def save(self, key, doc=None, *, modified=OLD, compress=False):
+        data = doc if isinstance(doc, bytes) else json.dumps(doc or {'ok': True}).encode()
+        if compress:
+            data = gzip.compress(data, mtime=0)
+        self.files[key] = data, dict(Key=key, Size=len(data), ETag='"' + hashlib.sha256(data).hexdigest() + '"',
+                                     LastModified=datetime.fromtimestamp(modified, timezone.utc))
+
+    def list_objects_v2(self, Bucket, Prefix, MaxKeys, Delimiter=None, ContinuationToken='0'):
+        entries = {}
+        for key, (_, meta) in self.files.items():
+            if not key.startswith(Prefix):
+                continue
+            tail = key[len(Prefix):]
+            if Delimiter and Delimiter in tail:
+                entries[Prefix + tail.partition(Delimiter)[0] + Delimiter] = None
+            else:
+                entries[key] = meta
+        start = int(ContinuationToken)
+        end = start + min(self.page_size, MaxKeys)
+        keys = sorted(entries)[start:end]
+        return dict(KeyCount=len(keys), IsTruncated=end < len(entries), NextContinuationToken=str(end),
+                    Contents=[entries[k] for k in keys if entries[k]],
+                    CommonPrefixes=[{'Prefix': k} for k in keys if not entries[k]])
+
+    def get_object(self, Bucket, Key, IfMatch=None):
+        self.reads.append(Key)
+        if Key not in self.files:
+            raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+        data, meta = self.files[Key]
+        if IfMatch and IfMatch != meta['ETag']:
+            raise ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'GetObject')
+        return dict(Body=io.BytesIO(data), ContentLength=len(data), ETag=meta['ETag'])
+
+    def get_bucket_versioning(self, Bucket):
+        return {'Status': self.versioning}
+
+    def delete_objects(self, Bucket, Delete):
+        self.deletes.append(Delete['Objects'])
+        result = dict(Deleted=[], Errors=[])
+        for item in Delete['Objects']:
+            key = item['Key']
+            if set(item) != {'Key', 'ETag'} or not item['ETag']:
+                raise AssertionError(item)
+            if self.error == key or self.files[key][1]['ETag'].strip('"') != item['ETag']:
+                result['Errors'].append(dict(Key=key, Code='PreconditionFailed'))
+            else:
+                del self.files[key]
+                result['Deleted'].append(dict(Key=key))
+        if self.after_delete:
+            self.after_delete()
+        return result
+
+
+class DatasetGC(unittest.TestCase):
+    def setUp(self):
+        self.s3 = MemoryS3()
+        self.store = gc.Store(self.s3, 'test', 3)
+        save = self.s3.save
+        for prefix, schema in gc.SCHEMAS.items():
+            root = dict(schema=schema + '.manifest.v1', dataset_id=A)
+            if prefix == gc.CYCLE:
+                root = dict(schema=schema + '.manifest.v1', version=A)
+            if prefix == gc.WORKBENCH:
+                root.update(schema='stock.golden.watchlist.v1', archives=[], source_dataset_id=A)
+            if prefix == gc.CHIPS:
+                root['active_slot'] = A
+            if prefix in (gc.PROJECTION, gc.TREND):
+                root['source_dataset_id'] = A
+            if prefix == gc.PROJECTION:
+                root.update(previous_dataset_id=None, archives=[])
+            save(prefix + 'manifest.json', root)
+            if prefix != gc.SAMPLE:
+                status = dict(schema=schema + '.status.v1', state='COMMITTED', dataset_id=A)
+                if prefix == gc.WORKBENCH:
+                    status.update(schema='stock.golden.update.v1', state='COMPLETE')
+                if prefix == gc.CYCLE:
+                    status = dict(state='partial')
+                save(prefix + 'status.json', status)
+            if prefix in (gc.PROJECTION, gc.WORKBENCH):
+                save(path(prefix, A, 'manifest.json'), root)
+        save(path(gc.TREND, A, 'screening.json'), dict(dataset_id=A, source_dataset_id=A))
+        save(path(gc.CHIPS, A), frame(), compress=True)
+        save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={}), compress=True)
+        self.publication(A)
+        save(path(gc.TRIANGLES, A, 'screening.json'))
+        self.stale = path(gc.TREND, B)
+        save(self.stale)
+
+    def publication(self, gen):
+        key = path(gc.CHIPS, gen, 'concentration-two-v1.json')
+        self.s3.save(key)
+        self.s3.save(gc.PUBLICATION, dict(schema='stock.chips.concentration.publication.v1',
+                                         dataset_id=gen, source=dict(dataset_id=gen, active_slot=gen),
+                                         payload_key=key))
+
+    def plan(self, age=48):
+        plan = gc.Plan(self.store, gc.Inventory().scan(self.store), age)
+        plan.discover()
+        return plan
+
+    def run_gc(self, apply=False):
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()):
+            inv = gc.Inventory().scan(self.store)
+            gc.report(gc.Plan(self.store, inv, 48), apply, self.store.active_leases(), Counter())
+        return json.loads(output.getvalue())
+
+    def test_default_dry_run_disjoint_totals_and_pagination(self):
+        with patch('sys.argv', ['gc']):
+            self.assertFalse(gc.options().apply)
+        self.s3.page_size = 2
+        self.s3.save(path(gc.TREND, C, 'screening.json'), dict(dataset_id=C, source_dataset_id=A))
+        for key in ['data/2026-12-25.json', 'data/manifest.json', 'data/stocks.json',
+                    'collector/checkpoint.tar.gz', 'collector/observations/old.json',
+                    gc.RAW + 'repair-2026-12-25/000001.json', 'collector/chips/followup-repair/claim',
+                    gc.PROJECTION + 'index-snapshots/' + A + '/sh000001.json',
+                    gc.PROJECTION + 'index-raw/foo', gc.PROJECTION + 'index-inputs/foo',
+                    path(gc.TREND, C, 'extra/000001.json'), path(gc.CHIPS, D, 'status.json'),
+                    path(gc.CHIPS, E, 'lease.json'), path(gc.CYCLE, D, 'analysis.json'),
+                    path(gc.SAMPLE, G), 'site-releases/old.json']:
+            self.s3.save(key)
+        result = self.run_gc()
+        self.assertEqual(result['mode'], 'dry-run')
+        self.assertFalse(result['changed_controls'])
+        self.assertFalse(self.s3.deletes)
+        self.assertEqual(sum(v['objects'] for v in result['total'].values()), len(self.s3.files))
+        self.assertEqual(sum(v['bytes'] for v in result['total'].values()),
+                         sum(len(v[0]) for v in self.s3.files.values()))
+        self.assertEqual(result['total']['reclaimable']['objects'], 1)
+        self.assertEqual(result['prefixes'][gc.TREND]['reclaimable']['ids'], [B])
+        self.assertEqual(result['total']['reclaimable']['GiB'], len(self.s3.files[self.stale][0]) / gc.GIB)
+        self.assertNotIn(path(gc.CHIPS, A), self.s3.reads)
+
+    def test_raw_candidates_cache_aliases_reused_slot_and_model(self):
+        save = self.s3.save
+        save(path(gc.CHIPS, A), frame(reused_from_generation=B, source={
+            'same_session_cached_raw_key': path(gc.RAW, C, '000001-aaaaaaaaaaaaaaaa.json'),
+            'original_history_raw_key': path(gc.RAW, D),
+            'prior_source_raw_key': path(gc.RAW, E)}), compress=True)
+        save(gc.MODEL + CODE + '.json', dict(security_id=CODE, _source_raw_key=path(gc.RAW, F)), compress=True)
+        for gen in (A, B, C, D, E, F, G):
+            save(path(gc.RAW, gen))
+            save(path(gc.RAW, gen, '000001-current-quote.json'))
+        save(path(gc.RAW, C, '000001-aaaaaaaaaaaaaaaa.json'))
+        plan = self.plan()
+        self.assertEqual(plan.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [G])
+        self.assertEqual(plan.stats['model_GET'], 1)
+        self.assertEqual(plan.stats['frame_GET'], 1)
+        self.assertFalse(any(k.startswith(gc.RAW) for k in self.s3.reads))
+
+    def test_all_protected_generations_and_independent_publication(self):
+        self.publication(C)
+        save = self.s3.save
+        save(gc.STATE, dict(dataset_id=D, active_slot=D, previous_slot=E, rows={},
+                            cache=[path(gc.RAW, B)], quote_refresh_parent_checkpoint=
+                            f'{gc.PRIVATE}recovery/{E}-aaaaaaaaaaaa.json'))
+        save(f'{gc.PRIVATE}recovery/{E}-aaaaaaaaaaaa.json',
+             dict(dataset_id=E, active_slot=E, rows={}, previous_slot=F))
+        save(gc.CHIPS + 'status.json', dict(schema='stock.chips.market.status.v1', state='RUNNING', dataset_id=G))
+        for gen in (C, D, E, F, G, H):
+            save(path(gc.CHIPS, gen), frame(gen, reused_from_generation=I if gen == F else None))
+        save(path(gc.CHIPS, H, 'screening.json'), modified=time.time())
+        for gen in (B, I, J):
+            save(path(gc.RAW, gen))
+        plan = self.plan()
+        self.assertEqual(plan.summary()['prefixes'][gc.CHIPS]['reclaimable']['ids'], [])
+        self.assertEqual(plan.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [J])
+        self.assertEqual(plan.stats['frame_GET'], 7)
+
+    def test_projection_previous_transitive_archives_trend_and_frozen_consumers(self):
+        save = self.s3.save
+        root = dict(schema='stock.golden-projection.daily.manifest.v1', dataset_id=A,
+                    source_dataset_id=A, previous_dataset_id=B, archives=[dict(dataset_id=C)])
+        save(gc.PROJECTION + 'manifest.json', root)
+        for gen in (B, C, D, '31c3b953170dd239'):
+            save(path(gc.PROJECTION, gen, 'manifest.json'), dict(dataset_id=gen, source_dataset_id=E,
+                 archives=[dict(dataset_id=D)] if gen == C else []))
+        save(path(gc.PROJECTION, F, 'batch.json'))
+        save(path(gc.TREND, A, 'screening.json'), dict(dataset_id=A, source_dataset_id=G))
+        for gen in (E, G, H, '105823211e44568a', 'c9b4155a3e9c87e4', 'b6b7196f317c4f9f'):
+            save(path(gc.CHIPS, gen), frame(gen))
+        summary = self.plan().summary()
+        self.assertEqual(summary['prefixes'][gc.PROJECTION]['reclaimable']['ids'], [F])
+        self.assertEqual(summary['prefixes'][gc.CHIPS]['reclaimable']['ids'], [H])
+        self.assertEqual(summary['absent_fixed_chips'], [])
+
+    def test_annotation_history_and_unleased_families(self):
+        self.s3.save(gc.ANNOTATIONS + CODE + '.json', dict(schema='stock.golden.annotations.v1',
+                     symbol=CODE, drawings=[dict(history=[dict(dataset_id=B)])],
+                     reviews=[dict(drawing_snapshot=dict(dataset_id=C), auto_context=dict(dataset_id=D))]))
+        plan = self.plan()
+        for gen in (B, C, D):
+            self.assertIn(gc.ANNOTATIONS + CODE + '.json', plan.reasons[gc.WORKBENCH, gen])
+        self.assertEqual(plan.stats['annotations'], 1)
+
+    def test_manifestless_video_space_stock_and_etf_seeds(self):
+        for gen in gc.VIDEO_SEEDS:
+            self.s3.save(path(gc.PROJECTION, gen), frame(gen, source={
+                'same_session_cached_raw_key': path(gc.RAW, B, '000001-current-quote.json'),
+                'original_history_raw_key': path(gc.RAW, C)}), compress=True)
+        self.s3.save(path(gc.RAW, B, '000001-current-quote.json'))
+        self.s3.save(path(gc.RAW, C))
+        self.s3.save(path(gc.RAW, D))
+        result = self.run_gc(True)
+        self.assertEqual(result['evidence']['video_seed_GET'], 2)
+        self.assertEqual(result['prefixes'][gc.RAW]['reclaimable']['ids'], [D])
+        for gen in gc.VIDEO_SEEDS:
+            self.assertIn(path(gc.PROJECTION, gen), self.s3.files)
+
+    def test_incomplete_protected_metadata_or_listing_blocks_gc(self):
+        self.s3.save(path(gc.PROJECTION, E), modified=time.time())
+        with self.assertRaisesRegex(gc.Unsafe, 'no protected dataset metadata'):
+            self.run_gc(True)
+        with patch.object(self.s3, 'list_objects_v2', return_value={
+                'IsTruncated': True, 'KeyCount': 0}):
+            with self.assertRaisesRegex(gc.Unsafe, 'pagination'):
+                self.run_gc(True)
+        self.assertFalse(self.s3.deletes)
+
+    def test_published_previous_requires_manifest_even_if_batch_exists(self):
+        self.s3.save(gc.PROJECTION + 'manifest.json', dict(schema='stock.golden-projection.daily.manifest.v1',
+                     dataset_id=A, previous_dataset_id=B, archives=[], source_dataset_id=A))
+        for batch in (False, True):
+            if batch:
+                self.s3.save(path(gc.PROJECTION, B, 'batch.json'), dict(dataset_id=B, source_dataset_id=D))
+            with self.assertRaisesRegex(gc.Unsafe, 'missing published manifest'):
+                self.run_gc(True)
+        self.assertFalse(self.s3.deletes)
+
+    def test_reinventory_reuses_only_identical_frames_and_apply_reads_again(self):
+        self.s3.save(path(gc.RAW, B))
+        self.s3.save(path(gc.RAW, C))
+        self.assertEqual(self.plan().stats['frame_GET'], 1)
+        self.assertEqual(self.plan().stats['unchanged_frames'], 1)
+        self.s3.save(path(gc.CHIPS, A), frame(reused_from_generation=B))
+        fresh = self.plan()
+        self.assertEqual(fresh.stats['frame_GET'], 1)
+        self.assertEqual(fresh.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [C])
+        args = SimpleNamespace(apply=True, min_age_hours=48)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            actual = gc.run(args, self.store, Counter())
+        self.assertEqual(actual['evidence']['frame_GET'], 1)
+        self.assertIn(path(gc.RAW, B), self.s3.files)
+
+    def test_short_body_retries_once_only_with_the_same_etag(self):
+        key = path(gc.CHIPS, A)
+        etag = self.s3.files[key][1]['ETag']
+        def truncated():
+            obj = self.s3.get_object('test', key)
+            obj['Body'] = io.BytesIO(b'{')
+            return obj
+        with patch.object(self.s3, 'get_object', side_effect=[
+                truncated(), self.s3.get_object('test', key)]) as get:
+            self.assertEqual(self.store.read(key, etag), frame())
+            self.assertEqual([call.kwargs['IfMatch'] for call in get.call_args_list], [etag, etag])
+        with patch.object(self.s3, 'get_object', side_effect=[truncated(), truncated()]) as get:
+            with self.assertRaisesRegex(gc.Unsafe, 'incomplete read'):
+                self.store.read(key, etag)
+            self.assertEqual(get.call_count, 2)
+        with patch.object(self.s3, 'get_object', return_value=truncated()) as get:
+            with self.assertRaisesRegex(gc.Unsafe, 'incomplete read'):
+                self.store.read(key)
+            self.assertEqual(get.call_count, 1)
+
+    def test_only_decision_relevant_stocks_require_reads(self):
+        self.s3.save(path(gc.CHIPS, A, '000002.json'), b'not accessed')
+        self.s3.save(path(gc.RAW, A, '000002.json'))
+        self.s3.save(path(gc.RAW, B))
+        self.s3.save(path(gc.RAW, C, '000003.json'))
+        plan = self.plan()
+        self.assertEqual(plan.stats['frame_GET'], 1)
+        self.assertEqual(plan.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [B, C])
+        self.assertNotIn(path(gc.CHIPS, A, '000002.json'), self.s3.reads)
+
+    def test_age_applies_to_whole_generation_and_longer_grace(self):
+        for gen in (B, C):
+            self.s3.save(path(gc.TRIANGLES, gen, 'bundle-001.json'))
+        self.s3.save(path(gc.TRIANGLES, B, 'screening.json'), modified=time.time() - 50 * 3600)
+        self.s3.save(path(gc.TRIANGLES, C, 'screening.json'), modified=time.time() - 20 * 3600)
+        self.assertEqual(self.plan().summary()['prefixes'][gc.TRIANGLES]['reclaimable']['ids'], [B])
+        self.assertEqual(self.plan(72).summary()['prefixes'][gc.TRIANGLES]['reclaimable']['ids'], [])
+
+    def test_all_missing_controls_fail_before_mutation(self):
+        for key in gc.ROOTS:
+            with self.subTest(key=key):
+                value = self.s3.files.pop(key)
+                with self.assertRaises(gc.Unsafe):
+                    self.run_gc(True)
+                self.s3.files[key] = value
+        self.assertFalse(self.s3.deletes)
+
+    def test_corrupt_ambiguous_or_unreadable_input_fails_closed(self):
+        for key, body in [(gc.STATE, b'{'), (gc.CHIPS+'status.json', b'{}'),
+                          (gc.PROJECTION+'manifest.json', b'{"dataset_id":"a","dataset_id":"b"}'),
+                          (gc.PUBLICATION, dict(dataset_id=A)), (gc.ANNOTATIONS+'x.json', b'null'),
+                          (gc.STATE, dict(dataset_id=A, active_slot=A, previous_slot='???', rows={}))]:
+            with self.subTest(key=key):
+                old = self.s3.files.get(key)
+                self.s3.save(key, body)
+                with self.assertRaises(gc.Unsafe):
+                    self.run_gc(True)
+                if old:
+                    self.s3.files[key] = old
+                else:
+                    del self.s3.files[key]
+        self.s3.save(path(gc.RAW, B))
+        self.s3.save(path(gc.CHIPS, A), frame(C))
+        with self.assertRaises(gc.Unsafe):
+            self.run_gc(True)
+        self.assertFalse(self.s3.deletes)
+
+    def test_all_leases_malformed_active_and_access_denied(self):
+        for key in gc.LEASES:
+            for expiry in (time.time() + 600, 'x', -1, True, float('nan')):
+                with self.subTest(key=key, expiry=expiry):
+                    self.s3.save(key, {'owner': 'busy', 'expiresAt' if key == gc.ACTIONS else 'expires': expiry})
+                    with self.assertRaises(gc.Unsafe):
+                        self.run_gc(True)
+                    del self.s3.files[key]
+        with patch.object(self.s3, 'get_object', side_effect=ClientError({'Error': {'Code': 'AccessDenied'}}, 'GET')):
+            with self.assertRaises(ClientError):
+                self.store.active_leases()
+        self.assertFalse(self.s3.deletes)
+
+    def test_must_complete_discovery_and_revalidate_before_delete(self):
+        plan = gc.Plan(self.store, gc.Inventory().scan(self.store), 48)
+        with self.assertRaises(gc.Unsafe):
+            plan.delete(Counter())
+        for key in (gc.STATE, gc.CHIPS+'manifest.json', gc.MODEL+CODE+'.json',
+                    gc.ANNOTATIONS+CODE+'.json', gc.LEASES[1]):
+            with self.subTest(key=key):
+                plan = self.plan()
+                old = self.s3.files.get(key)
+                self.s3.save(key, {'changed': True})
+                with self.assertRaises(gc.Unsafe):
+                    plan.delete(Counter())
+                if old:
+                    self.s3.files[key] = old
+                else:
+                    del self.s3.files[key]
+        self.s3.versioning = 'Suspended'
+        with self.assertRaises(gc.Unsafe):
+            self.run_gc(True)
+        self.assertFalse(self.s3.deletes)
+
+    def test_idempotent_batched_delete_including_stale_raw(self):
+        self.s3.save(gc.LEASES[1], {'owner': 'released', 'expires': 0})
+        for i in range(2, 1003):
+            self.s3.save(path(gc.TREND, B, f'{i:06d}.json'))
+        self.s3.save(path(gc.RAW, B))
+        original = dict(self.s3.files)
+        result = self.run_gc(True)
+        self.assertEqual(list(map(len, self.s3.deletes)), [1000, 2, 1])
+        self.assertEqual(result['receipt']['confirmed_objects'], 1003)
+        self.assertEqual(result['receipt']['confirmed_bytes'], sum(len(original[key][0])
+                         for key in original.keys() - self.s3.files.keys()))
+        self.assertEqual(self.run_gc(True)['total']['reclaimable']['objects'], 0)
+        self.assertEqual(len(self.s3.deletes), 3)
+
+    def test_generation_refresh_or_added_sibling_blocks_entire_group(self):
+        for key in (self.stale, path(gc.TREND, B, '000002.json')):
+            plan = self.plan()
+            self.s3.save(key, modified=time.time())
+            with self.assertRaisesRegex(gc.Unsafe, 'membership'):
+                plan.delete(Counter())
+            self.s3.save(self.stale)
+        self.assertFalse(self.s3.deletes)
+
+    def test_partial_response_and_new_lease_stop_further_batches(self):
+        self.s3.save(path(gc.RAW, C))
+        self.s3.save(path(gc.TREND, B, '000002.json'))
+        plan = self.plan()
+        self.s3.error = self.stale
+        receipt = Counter()
+        with self.assertRaisesRegex(gc.Unsafe, 'partial delete'):
+            plan.delete(receipt)
+        self.assertEqual(receipt['confirmed_objects'], 1)
+        self.assertIn(self.stale, self.s3.files)
+        self.assertEqual(len(self.s3.deletes), 1)
+        self.s3.error = None
+        self.s3.after_delete = lambda: self.s3.save(gc.ACTIONS, dict(owner='writer', expiresAt=time.time()+600))
+        with self.assertRaises(gc.Unsafe):
+            self.run_gc(True)
+        self.assertIn(path(gc.RAW, C), self.s3.files)
+        self.assertEqual(len(self.s3.deletes), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

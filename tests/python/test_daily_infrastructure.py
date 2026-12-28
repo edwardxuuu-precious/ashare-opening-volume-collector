@@ -40,6 +40,9 @@ class DailyInfrastructureTests(unittest.TestCase):
    self.assertEqual(nve['NoncurrentDays'],1)
    self.assertEqual(nve['NewerNoncurrentVersions'],3)
   self.assertEqual(by_id['stock-chips-concentration-checkpoints-fourteen-days']['ExpirationInDays'],14)
+  self.assertEqual(by_id['stock-chips-raw-old-versions-seven-days'], {
+   'Id':'stock-chips-raw-old-versions-seven-days', 'Status':'Enabled', 'Prefix':'collector/chips/raw/',
+   'NoncurrentVersionExpiration':{'NoncurrentDays':7}})
   self.assertTrue(by_id['stock-expired-delete-markers-cleanup']['ExpiredObjectDeleteMarker'])
   expiring={r['Prefix'] for r in rules if 'ExpirationInDays' in r}
   self.assertEqual(expiring,{'collector/imports/','collector/chips/concentration-two-v1/'})
@@ -53,6 +56,8 @@ class DailyInfrastructureTests(unittest.TestCase):
    if r.get('Prefix')=='' and 'NoncurrentVersionExpiration' in r and 'ExpirationInDays' not in r
   ]
   self.assertEqual(len(catchall),1)
+  self.assertEqual(catchall[0]['Id'],'stock-default-old-versions-seven-days')
+  self.assertEqual(catchall[0]['NoncurrentVersionExpiration'],{'NoncurrentDays':7,'NewerNoncurrentVersions':5})
   nve=catchall[0]['NoncurrentVersionExpiration']
   self.assertLessEqual(nve['NoncurrentDays'],7)
   self.assertGreaterEqual(nve.get('NewerNoncurrentVersions',0),1)
@@ -60,4 +65,15 @@ class DailyInfrastructureTests(unittest.TestCase):
    matching=[r for r in enabled if future_key.startswith(r.get('Prefix',''))]
    self.assertTrue(any('NoncurrentVersionExpiration' in r for r in matching),future_key)
    self.assertFalse(any('ExpirationInDays' in r for r in matching),future_key)
+ def test_inline_template_size_and_exact_handler_source(self):
+  import base64,io,re,zipfile
+  template=json.loads((ROOT/'deploy/auth/template.json').read_text())
+  self.assertLessEqual(len(json.dumps(template,separators=(',',':'),ensure_ascii=False).encode()),51200)
+  function=template['Resources']['Function']['Properties']
+  self.assertEqual(function['Handler'],'index.handler')
+  code=function['Code']['ZipFile']
+  self.assertIn('from _stock_auth_handler import handler',code)
+  payload=re.search(r"_bundle64\.b64decode\('([A-Za-z0-9+/=]+)'\)",code).group(1)
+  with zipfile.ZipFile(io.BytesIO(base64.b64decode(payload,validate=True))) as archive:
+   self.assertEqual(archive.read('_stock_auth_handler.py'),(ROOT/'deploy/auth/handler.py').read_text().encode())
 if __name__=='__main__':unittest.main()

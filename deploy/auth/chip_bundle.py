@@ -15,8 +15,11 @@ MODULES=('backend/__init__.py','backend/chips/__init__.py','backend/chips/model.
 def inline_handler():
     buffer=BytesIO()
     with zipfile.ZipFile(buffer,'w',zipfile.ZIP_DEFLATED) as archive:
-        for name in MODULES:
-            info=zipfile.ZipInfo(name,date_time=(1980,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED
+        # Keep the handler inside the same deterministic archive so TemplateBody
+        # fits the inline CloudFormation limit without changing index.handler.
+        for name in (*MODULES, 'deploy/auth/handler.py'):
+            member = '_stock_auth_handler.py' if name == 'deploy/auth/handler.py' else name
+            info=zipfile.ZipInfo(member,date_time=(1980,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED
             path=ROOT/name
             source=path.read_text(encoding='utf-8').replace('\r\n','\n') if path.exists() else '' if name.endswith('/__init__.py') else None
             if source is None:raise FileNotFoundError(path)
@@ -27,4 +30,4 @@ def inline_handler():
         f"_chip_library='/tmp/stock-chip-library-{digest}.zip'\n"
         f"_bundle_path.Path(_chip_library).write_bytes(_bundle64.b64decode({base64.b64encode(raw).decode()!r}))\n"
         "_bundle_sys.path.insert(0,_chip_library)\n")
-    return bootstrap+(ROOT/'deploy/auth/handler.py').read_text(encoding='utf-8')
+    return bootstrap+'from _stock_auth_handler import handler\n'
