@@ -104,18 +104,26 @@ class Storage:
 
     def put_immutable(self, key, value):
         from botocore.exceptions import ClientError
-        try:
-            return self.put(key, value, new=True, compressed=True)
-        except ClientError as exc:
-            if exc.response['Error']['Code'] not in ('PreconditionFailed', 'ConditionalRequestConflict'):
-                raise
-            existing, etag, _ = self.get(key, max_bytes=6 * 1024 * 1024, max_decoded_bytes=16 * 1024 * 1024)
-            if existing != value:
-                raise RuntimeError('IMMUTABLE_TREND_RESULT_CONFLICT') from exc
-            return etag
+        for attempt in range(2):
+            try:
+                return self.put(key, value, new=True, compressed=True)
+            except ClientError as exc:
+                code = exc.response['Error']['Code']
+                if code not in ('PreconditionFailed', 'ConditionalRequestConflict', 'InternalError'):
+                    raise
+                # A server error may follow a successful write. Verify the
+                # exact key first, then allow one conditional create if absent.
+                existing, etag, _ = self.get(key, max_bytes=6 * 1024 * 1024, max_decoded_bytes=16 * 1024 * 1024)
+                if code == 'InternalError' and existing is None:
+                    if attempt:
+                        raise
+                    continue
+                if existing != value:
+                    raise RuntimeError('IMMUTABLE_TREND_RESULT_CONFLICT') from exc
+                return etag
 
 
-def validate_source(manifest, screening):
+def validate_manifest(manifest):
     if not isinstance(manifest, dict) or manifest.get('schema') != 'stock.chips.market.manifest.v1':
         raise ValueError('SOURCE_MANIFEST_SCHEMA')
     dataset = manifest.get('dataset_id')
@@ -126,6 +134,14 @@ def validate_source(manifest, screening):
     count = manifest.get('universe_total')
     if type(count) is not int or not 1 <= count <= MAX_SOURCE_ROWS or manifest.get('scanned_count') != count:
         raise ValueError('SOURCE_UNIVERSE_INCOMPLETE')
+    if 'screening_sha256' in manifest and (not isinstance(manifest['screening_sha256'], str)
+            or not re.fullmatch('[a-f0-9]{64}', manifest['screening_sha256'])):
+        raise ValueError('SOURCE_SCREEN_DIGEST_INVALID')
+    return dataset, as_of, count
+
+
+def validate_source(manifest, screening):
+    dataset, as_of, count = validate_manifest(manifest)
     if (not isinstance(screening, dict) or screening.get('schema') != 'stock.chips.market.screen.v1'
             or screening.get('dataset_id') != dataset or screening.get('as_of') != as_of):
         raise ValueError('SOURCE_SCREEN_IDENTITY')
@@ -143,6 +159,33 @@ def validate_source(manifest, screening):
         codes.add(code)
         stocks.append({'code': code, 'name': name})
     return sorted(stocks, key=lambda value: value['code'])
+
+
+def read_stocks(store, manifest):
+    dataset, _, _ = validate_manifest(manifest)
+    screen, _, sha = store.get(SOURCE_PREFIX + dataset + '/screening.json',
+                               max_bytes=6 * 1024 * 1024, max_decoded_bytes=64 * 1024 * 1024)
+    if 'screening_sha256' in manifest and manifest['screening_sha256'] != sha:
+        raise ValueError('SOURCE_SCREEN_DIGEST_MISMATCH')
+    return validate_source(manifest, screen), sha
+
+
+def stock_inputs(store, current, source, manifest_sha, identity, schema):
+    """Skip the immutable screen only for an exact, digest-bound publication."""
+    dataset, day, count = validate_manifest(source)
+    screen_sha = source.get('screening_sha256')
+    stocks = None
+    if screen_sha is None:  # Legacy publications have no manifest-bound digest.
+        stocks, screen_sha = read_stocks(store, source)
+    same = (current is not None and current.get('schema') == schema
+            and current.get('as_of') == day and current.get('source_dataset_id') == dataset
+            and current.get('stock_total', current.get('universe_total')) == count
+            and current.get('execution_identity') == identity
+            and current.get('source_manifest_sha256') == manifest_sha
+            and current.get('source_screening_sha256') == screen_sha)
+    if not same and stocks is None:
+        stocks, screen_sha = read_stocks(store, source)
+    return stocks, screen_sha, same
 
 
 def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
@@ -190,17 +233,16 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
         if manifest.get('as_of') != requested:
             raise ValueError('SOURCE_DATE_DIFFERS_FROM_REQUESTED_SESSION')
         source_dataset = manifest.get('active_slot')
-        if not isinstance(source_dataset, str) or not re.fullmatch(r'[a-f0-9]{16}', source_dataset):
-            raise ValueError('SOURCE_SLOT_IDENTITY')
-        screening, _, screen_sha = store.get(SOURCE_PREFIX + source_dataset + '/screening.json',
-                                             max_bytes=6 * 1024 * 1024, max_decoded_bytes=64 * 1024 * 1024)
-        stocks = validate_source(manifest, screening)
-        total = len(stocks)
         identity = implementation_identity()
+        stocks, screen_sha, same = stock_inputs(
+            store, current, manifest, manifest_sha, identity, 'stock.trend-volume.daily.manifest.v1')
+        total = manifest['universe_total']
         dataset = digest(encoded({'source_manifest_sha256': manifest_sha, 'source_screening_sha256': screen_sha,
                                   'source_dataset_id': source_dataset, 'as_of': requested,
                                   'execution_identity': identity['sha256']}))[:16]
-        if current and current.get('dataset_id') == dataset and current.get('source_dataset_id') == source_dataset:
+        if same:
+            if current.get('dataset_id') != dataset or current.get('universe_total') != total:
+                raise ValueError('TREND_PUBLICATION_IDENTITY_CONFLICT')
             scanned = total
             status('COMMITTED', '最新已发布行情批次已完成筛选，规则与输入未变。')
             return {'outcome': 'ALREADY_COMMITTED', 'as_of': requested, 'dataset_id': dataset,

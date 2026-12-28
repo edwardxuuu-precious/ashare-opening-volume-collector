@@ -5,10 +5,7 @@ on:
       as_of:
         description: Completed trading session YYYY-MM-DD, empty selects latest
         type: string
-  workflow_run:
-    workflows: [Daily whole-market chip estimates]
-    types: [completed]
-    branches: [main]
+  workflow_call:
   schedule:
     # Shanghai 15:45 first update; 16:15, 17:15 and 20:15 bounded catch-ups.
     # Independent of the long whole-market chip workflow.

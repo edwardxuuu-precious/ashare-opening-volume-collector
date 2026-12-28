@@ -5,10 +5,7 @@ on:
       as_of:
         description: Completed saved session YYYY-MM-DD; empty follows latest completed session
         type: string
-  workflow_run:
-    workflows: [Daily whole-market chip estimates]
-    types: [completed]
-    branches: [main]
+  workflow_call:
   schedule:
     - cron: '40 13,18 * * 1-5'
 permissions:

@@ -2,6 +2,7 @@ import ast
 from pathlib import Path
 import re
 import unittest
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,10 +50,33 @@ class DailyWorkflowTriggers(unittest.TestCase):
             for conclusion in ('success', 'failure', 'cancelled', 'timed_out', 'skipped', None):
                 with self.subTest(workflow=filename, conclusion=conclusion):
                     self.assertEqual(permits(text, conclusion=conclusion), conclusion == 'success')
-            upstream = ('Collect opening volume into private storage' if filename == 'chips.yml'
-                        else 'Daily whole-market chip estimates')
-            self.assertIn(f'workflows: [{upstream}]', text)
-            self.assertIn('types: [completed]', text)
+            triggers = yaml.load(text, Loader=yaml.BaseLoader)['on']
+            if filename == 'chips.yml':
+                self.assertEqual(triggers['workflow_run'], {'workflows': ['Collect opening volume into private storage'],
+                                                           'types': ['completed'], 'branches': ['main']})
+            else:
+                self.assertEqual(set(triggers), {'workflow_call', 'schedule', 'workflow_dispatch'})
+
+    def test_chips_skip_or_failed_job_cannot_fan_out_and_derive_can_catch_up(self):
+        text = (ROOT / '.github/workflows/chips.yml').read_text()
+        jobs = yaml.load(text, Loader=yaml.BaseLoader)['jobs']
+        chips = jobs['chips']
+        self.assertEqual(chips['outputs']['published'], '${{ steps.source.outputs.published }}')
+        steps = {step.get('id'): step for step in chips['steps']}
+        self.assertIn("steps.followup.outputs.should_run == 'true'", steps['source_budget']['if'])
+        self.assertIn("steps.source_budget.outcome == 'success'", steps['source']['if'])
+        tail = ' '.join(steps['concentration']['if'].split())
+        self.assertIn("(inputs.mode == 'derive' || (github.event_name == 'workflow_dispatch' && "
+                      "inputs.automatic_origin == '') || steps.followup.outputs.concentration_due == 'true')", tail)
+        for filename, switch in WORKFLOWS.items():
+            if filename == 'chips.yml':
+                continue
+            job = jobs[Path(filename).stem]
+            self.assertEqual(job['needs'], 'chips')
+            self.assertEqual(job['if'], "needs.chips.result == 'success' && needs.chips.outputs.published == 'true' "
+                             f"&& vars.{switch} != 'true'")
+            self.assertEqual(job['uses'], './.github/workflows/' + filename)
+            self.assertEqual(job['permissions'], {'contents': 'read', 'id-token': 'write'})
 
     def test_automatic_events_keep_stop_branch_and_repository_boundaries(self):
         for filename in WORKFLOWS:

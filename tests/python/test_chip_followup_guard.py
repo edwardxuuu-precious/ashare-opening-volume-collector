@@ -64,6 +64,15 @@ class Decisions(unittest.TestCase):
             with self.assertRaises(ValueError):g.verify_publication(m,'2026-10-26')
 
 class Followup(unittest.TestCase):
+    def test_skips_outside_the_window_and_active_writers_do_not_probe_concentration(self):
+        def forbidden(key):self.fail(key)
+        early=g.run_guard(forbidden,Clock('2026-10-26T10:00:00'))
+        self.assertFalse(g.concentration_due(early,None,forbidden))
+        day='2026-10-26'
+        for reason in ('CHIP_WRITER_ACTIVE','WORKER_CLEANUP_NOT_CONFIRMED','AUTOMATIC_SLOT_CLAIM_CONFLICT'):
+            self.assertFalse(g.concentration_due(dict(early,reason=reason),manifest(day),forbidden))
+        self.assertTrue(g.concentration_due({'should_run':'true'},None,forbidden))
+
     def test_before_close_never_reads_metadata(self):
         def forbidden(key):self.fail('Unexpected metadata read')
         self.assertEqual(g.run_guard(forbidden,Clock('2026-10-26T10:00:00'))['should_run'],'false')

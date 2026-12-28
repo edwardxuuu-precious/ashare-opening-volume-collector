@@ -66,6 +66,11 @@ class FakeStore:
         self.seed(daily.SOURCE_PREFIX + SOURCE + '/screening.json',
                   {'schema': 'stock.chips.market.screen.v1', 'dataset_id': SOURCE, 'as_of': AS_OF, 'rows': rows})
 
+    def bind_screen(self):
+        key = daily.SOURCE_PREFIX + SOURCE + '/screening.json'
+        self.values[daily.SOURCE_MANIFEST]['screening_sha256'] = digest(encoded(self.values[key]))
+        return key
+
     def seed(self, key, value):
         self.values[key] = deepcopy(value)
         self.etags[key] = 'version-1'
@@ -97,6 +102,50 @@ class FakeStore:
 
 
 class DailyTrendTests(unittest.TestCase):
+    def test_bound_screen_repeat_is_metadata_only_and_changed_screen_is_checked(self):
+        store = FakeStore()
+        key = store.bind_screen()
+        first = daily.run(store, as_of=AS_OF, progress=None)
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            repeat = daily.run(store, as_of=AS_OF, progress=None)
+        self.assertEqual(repeat['outcome'], 'ALREADY_COMMITTED')
+        self.assertEqual(first['dataset_id'], repeat['dataset_id'])
+        self.assertEqual({call.args[0] for call in reads.call_args_list},
+                         {daily.PREFIX + 'lease.json', daily.PREFIX + 'manifest.json', daily.SOURCE_MANIFEST})
+        store.values[daily.SOURCE_MANIFEST]['screening_sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'SOURCE_SCREEN_DIGEST_MISMATCH'):
+            daily.run(store, as_of=AS_OF, progress=None)
+        self.assertEqual(store.values[daily.PREFIX + 'manifest.json']['dataset_id'], first['dataset_id'])
+        store.values[key]['rows'][0]['screen_status'] = 'PASS'
+        store.bind_screen()
+        self.assertNotEqual(daily.run(store, as_of=AS_OF, progress=None)['dataset_id'], first['dataset_id'])
+
+    def test_immutable_internal_error_checks_result_before_one_conditional_retry(self):
+        from botocore.exceptions import ClientError
+        error = ClientError({'Error': {'Code': 'InternalError'}}, 'PutObject')
+        store = self.storage_with(None)
+        value = {'dataset_id': DATASET}
+        for existing, expected_calls in ((value, 1), (None, 2)):
+            with patch.object(store, 'put', side_effect=[error, 'etag']) as put, \
+                    patch.object(store, 'get', return_value=(existing, 'etag', None)) as read:
+                self.assertEqual(store.put_immutable('key', value), 'etag')
+                self.assertEqual(put.call_count, expected_calls)
+                self.assertEqual(read.call_count, 1)
+                for call in put.call_args_list:
+                    self.assertEqual(call.args, ('key', value))
+                    self.assertTrue(call.kwargs['new'])
+        for existing, exception, attempts in (({}, RuntimeError, 1), (None, ClientError, 2)):
+            with patch.object(store, 'put', side_effect=error) as put, \
+                    patch.object(store, 'get', return_value=(existing, None, None)), self.assertRaises(exception):
+                try:
+                    store.put_immutable('key', value)
+                finally:
+                    self.assertEqual(put.call_count, attempts)
+        with patch.object(store, 'put', side_effect=error) as put, patch.object(store, 'get', side_effect=OSError):
+            with self.assertRaises(OSError):
+                store.put_immutable('key', value)
+            self.assertEqual(put.call_count, 1)
+
     def storage_with(self, response):
         value = object.__new__(daily.Storage)
         value.bucket = 'fictional-private-bucket'

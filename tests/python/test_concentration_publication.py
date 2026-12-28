@@ -10,6 +10,7 @@ from test_concentration import DATASET
 from backend.chips import concentration_publication as publication
 from backend.chips import concentration_two as engine
 from backend.chips import concentration_two_runner as runner
+from tooling import chip_followup_guard as guard
 
 
 class PublicationStore(Store):
@@ -42,6 +43,28 @@ def complete(store):
 
 
 class CompletePublication(unittest.TestCase):
+    def test_skipped_guard_reads_only_the_pointer_and_catches_up_missing_or_older_publications(self):
+        store = PublicationStore()
+        complete(store)
+        source = store.objects[runner.MANIFEST]
+        pointer = publication.complete_publication(store, source)
+        result = {'should_run': 'false', 'as_of': source['as_of'], 'reason': 'TODAY_ALREADY_PUBLISHED'}
+        reads = []
+        def fetch(key):
+            reads.append(key)
+            return pointer
+        self.assertFalse(guard.concentration_due(result, source, fetch))
+        self.assertEqual(reads, [publication.PUBLICATION])
+        self.assertTrue(guard.concentration_due(result, source, lambda _: None))
+        newer = PublicationStore('1'*16, '2026-10-30T12:00:00Z').objects[runner.MANIFEST]
+        self.assertTrue(guard.concentration_due(result, newer, fetch))
+        self.assertFalse(publication.catchup_due(dict(newer, generated_at='2026-10-30T09:00:00Z'), pointer))
+        with self.assertRaisesRegex(ValueError, 'SAME_DATASET_CONFLICT'):
+            guard.concentration_due(result, dict(source, extra='changed'), fetch)
+        with self.assertRaisesRegex(ValueError, 'BINDING_CONFLICT'):
+            publication.catchup_due(source, dict(pointer, payload_key='wrong'))
+        self.assertEqual(store.publication_writes, 0)
+
     def test_storage_uses_etag_conditions_and_reads_the_committed_pointer(self):
         value = {'schema': 'INVENTED'}
         class S3:

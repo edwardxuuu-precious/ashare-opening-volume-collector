@@ -827,6 +827,14 @@ def _calculate(store,source,stock,ctx,*,defer_missing=False):
         rejected=preserve_rejected(getattr(e,'chip_rejected_sources',[]))
         if rejected:value['rejected_sources']=rejected
         if getattr(e,'chip_source_errors',None):value['source_errors']=e.chip_source_errors
+    # A fresh close cannot supply a missing previous-session anchor. Keep
+    # these models MISSING and preserve their exact evidence across resumes.
+    if (row['chip_status']=='MISSING'
+        and (value.get('history') and value['history'][-1]['date']==as_of
+             or as_of in value.get('source_audit',{}).get('confirmed_no_trade_sessions',[]))
+        and any(reason in value['reasons'] for reason in (
+            'REQUESTED_SOURCE_DATES_MISSING:'+days[-2], 'UNCONFIRMED_NO_TRADE_GAP:'+days[-2]))):
+        row['historical_model_gap']=True
     value['execution_identity']=ctx.get('execution_identity')
     value['screening_row']=row
     if defer_missing and row.get('chip_status')=='MISSING' and transient:
@@ -1090,6 +1098,8 @@ def run(store,*,as_of,max_minutes=285,workers=4):
             'limit_evidence':'Vendor closing-limit pool matched to exact unadjusted daily close; uncertain candidates remain UNKNOWN',
             'universe_receipts':state['universe_receipts'],'pool_receipts':state['pool_receipts'],
             'reference_receipts':state.get('reference_receipts',[]),'inclusive_closing_pool_receipts':state.get('closing_pool_receipts',[])}
+        historical=sum(r['chip_status']=='MISSING' and r.get('historical_model_gap') is True for r in rows)
+        if historical:manifest['input_repair']['historical_gap_count']=historical
         assert_owned()
         screening={'schema':'stock.chips.market.screen.v1','dataset_id':dataset,'as_of':as_of,'rows':rows,'unchanged_threshold':None}
         manifest['screening_response_upper_bound_bytes']=response_upper_bound(screening)
@@ -1100,6 +1110,7 @@ def run(store,*,as_of,max_minutes=285,workers=4):
         if existing_screen is None:
             assert_owned();store.put(screen_key,screening,new=True,compressed=True)
         elif existing_screen!=screening: raise RuntimeError('IMMUTABLE_SCREEN_CONFLICT')
+        manifest['screening_sha256']=hashlib.sha256(encoded(existing_screen if existing_screen is not None else screening)).hexdigest()
         golden=golden_document(manifest,[r['golden_grid'] for r in rows])
         if response_upper_bound(golden)>=5900000:raise ValueError('GOLDEN_SCREEN_EXCEEDS_AUTHENTICATED_API_LIMIT')
         golden_key=f'data/chips/daily/{slot}/golden.json'
@@ -1126,5 +1137,8 @@ def main():
     remaining=int((a.max_minutes*60-(time.monotonic()-started))/60)
     if value.get('outcome')=='COMMITTED' and value['as_of']<target and remaining>=3:
         value=run(store,as_of=target,max_minutes=remaining)
+    if os.environ.get('GITHUB_OUTPUT') and value.get('outcome')=='COMMITTED' and value['as_of']==target:
+        with Path(os.environ['GITHUB_OUTPUT']).open('a',encoding='utf-8') as output:
+            output.write('published=true\n')
     print(json.dumps(value,ensure_ascii=False),flush=True)
 if __name__=='__main__': main()

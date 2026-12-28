@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from deploy.actions.dispatcher import (CATCHUP_FAILURE_LIMIT, SHANGHAI, STATE_KEY, choose_work,
-                                       dispatch_once, installation_token, trim_ledger)
+                                       dispatch_chips_once, dispatch_once, installation_token, trim_ledger)
 from deploy.actions.scheduler import template
 
 try:
@@ -75,6 +75,39 @@ class FakeGitHub:
 
 
 class DispatcherDecisionTests(unittest.TestCase):
+    def test_verified_primary_and_complete_collection_leave_late_slots_to_native_cron(self):
+        day = '2026-09-08'
+        s3 = MemoryS3(status(targets={day: {'dataComplete': True, 'priceDataComplete': True}}))
+        primary = {'state': 'submitted', 'runId': 100, 'auto_slot': 'primary', 'as_of': day}
+        s3.data[STATE_KEY] = {'attempts': {'chips:' + day + ':primary': primary}}
+        github = FakeGitHub()
+        github.runs[100] = {'status': 'completed', 'conclusion': 'success'}
+        with patch.object(s3, 'get_object', wraps=s3.get_object) as reads:
+            result = dispatch_chips_once({}, s3, 'bucket', lambda: github, at('21:22'))
+            overnight = dispatch_chips_once({}, s3, 'bucket', lambda: self.fail('No second GitHub poll'),
+                                            at('02:22', '2026-09-09'))
+        for decision in (result, overnight):
+            self.assertEqual(decision['reason'], 'chip_native_catchup')
+            self.assertFalse(decision['dispatched'])
+        self.assertEqual([request['Key'] for request in s3.writes], [STATE_KEY])
+        self.assertEqual({call.kwargs.get('Key') or call.args[1] for call in reads.call_args_list},
+                         {'collector/refresh-status.json', STATE_KEY})
+
+    def test_failed_primary_preserves_watchdog_even_with_complete_collection(self):
+        day = '2026-09-08'
+        s3 = MemoryS3(status(targets={day: {'dataComplete': True, 'priceDataComplete': True}}))
+        primary = {'state': 'submitted', 'runId': 100, 'auto_slot': 'primary', 'as_of': day}
+        s3.data[STATE_KEY] = {'attempts': {'chips:' + day + ':primary': primary}}
+        github = FakeGitHub()
+        github.active = lambda workflow: False
+        github.dispatch_chips = lambda work: {'workflow_run_id': 101}
+        for observation in ({'status': 'completed', 'conclusion': 'failure'}, RuntimeError('unavailable')):
+            s3.data[STATE_KEY] = {'attempts': {'chips:' + day + ':primary': primary}}
+            with patch.object(github, 'run', side_effect=[observation]):
+                result = dispatch_chips_once({}, s3, 'bucket', lambda: github, at('21:22'))
+            self.assertTrue(result['dispatched'])
+            self.assertEqual(result['auto_slot'], 'evening')
+
     def test_price_boundary_matches_collector_contract(self):
         from deploy.actions.dispatcher import PRICE_REQUIRED_FROM
         from backend.scripts.reconciliation import PRICE_REQUIRED_FROM as collector_boundary

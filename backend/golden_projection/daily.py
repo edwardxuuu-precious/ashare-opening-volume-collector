@@ -11,7 +11,7 @@ import time
 import uuid
 
 from backend.chips.calendar import sessions
-from backend.trend_volume.daily import Storage, validate_source, latest_completed_session
+from backend.trend_volume.daily import Storage, read_stocks, stock_inputs, latest_completed_session
 from .model import RULE_ID, POLICY_SHA256, classify_frame, unknown_detail, digest, encoded, parameter_values
 from .index_sources import INDEX_SPECS, INDEX_SYMBOLS, BaoIndexSource, ReadyIndex, prepare_indices
 
@@ -48,6 +48,13 @@ def implementation_identity():
              for name in ('__init__.py', 'policy.json', 'model.py', 'daily.py', 'index_sources.py')}
     files['price_geometry.py'] = digest((root.parent / 'chips' / 'price_geometry.py').read_bytes().replace(b'\r\n', b'\n'))
     return {'sha256': digest(encoded(files)), 'files': files, 'rule_id': RULE_ID, 'policy_sha256': POLICY_SHA256}
+
+
+def generation_id(manifest_sha, screen_sha, previous_id, generation_day, index_fingerprint, identity):
+    return digest(encoded({'source_manifest_sha256': manifest_sha, 'source_screening_sha256': screen_sha,
+                           'previous_dataset_id': previous_id, 'generation_day': generation_day,
+                           'index_source_fingerprint': index_fingerprint,
+                           'execution_identity': identity['sha256']}))[:16]
 
 
 def previous_publication(store, current, requested):
@@ -111,24 +118,24 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
         if source.get('as_of') != requested:
             raise ValueError('SOURCE_DATE_DIFFERS_FROM_REQUESTED_SESSION')
         source_dataset = source.get('active_slot')
-        screening, _, source_screen_sha = store.get(SOURCE_PREFIX + str(source_dataset) + '/screening.json',
-                                                     max_bytes=6 * 1024 * 1024, max_decoded_bytes=64 * 1024 * 1024)
-        stocks = validate_source(source, screening)
-        stock_total = len(stocks)
+        identity = implementation_identity()
+        stocks, source_screen_sha, same = stock_inputs(
+            store, current, source, source_manifest_sha, identity, 'stock.golden-projection.daily.manifest.v1')
+        stock_total = source['universe_total']
         total = stock_total + len(INDEX_SPECS)
-        status('RUNNING', '正在核对股票来源并准备两个指数的同日行情。')
+        if stocks is not None:
+            status('RUNNING', '正在核对股票来源并准备两个指数的同日行情。')
+        # Index availability can change independently of an immutable chip scan.
         indices = prepare_indices(store, requested, deadline=deadline - 75,
                                   source_factory=index_source_factory)
         index_inputs = {item.spec.code: item for item in indices.inputs}
-        identity = implementation_identity()
-        if (current and current.get('source_dataset_id') == source_dataset
-                and current.get('execution_identity', {}).get('sha256') == identity['sha256']
-                and current.get('source_manifest_sha256') == source_manifest_sha
-                and current.get('source_screening_sha256') == source_screen_sha
-                and current.get('index_source_fingerprint') == indices.fingerprint
-                and current.get('index_source_dataset_id') == indices.dataset_id
-                and current.get('as_of') == requested):
-            dataset = current['dataset_id']
+        if same and current.get('index_source_fingerprint') == indices.fingerprint:
+            dataset = generation_id(source_manifest_sha, source_screen_sha, current.get('previous_dataset_id'),
+                                    local_day(current['generated_at']), indices.fingerprint, identity)
+            if (current.get('dataset_id') != dataset or current.get('index_source_dataset_id') != indices.dataset_id
+                    or current.get('stock_total') != stock_total or current.get('universe_total') != total
+                    or current.get('index_symbols') != list(INDEX_SYMBOLS) or current.get('index_total') != len(INDEX_SPECS)):
+                raise ValueError('PROJECTION_PUBLICATION_IDENTITY_CONFLICT')
             scanned = total
             status('COMMITTED', '行情和画线规则未变化，保留同一完整批次。')
             return {'outcome': 'ALREADY_COMMITTED', 'as_of': requested, 'dataset_id': current['dataset_id'],
@@ -136,13 +143,13 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
                     'universe_total': total,
                     'source_reads': getattr(store, 'source_reads', 0) - source_reads_before,
                     'new_market_source_requests': indices.provider_queries, 'index_source_attempts': indices.attempts}
+        if stocks is None:
+            stocks, source_screen_sha = read_stocks(store, source)
         previous = previous_publication(store, current, requested)
         previous_id = previous['dataset_id'] if previous else None
         generation_day = local_day(now())
-        dataset = digest(encoded({'source_manifest_sha256': source_manifest_sha, 'source_screening_sha256': source_screen_sha,
-                                  'previous_dataset_id': previous_id, 'generation_day': generation_day,
-                                  'index_source_fingerprint': indices.fingerprint,
-                                  'execution_identity': identity['sha256']}))[:16]
+        dataset = generation_id(source_manifest_sha, source_screen_sha, previous_id,
+                                generation_day, indices.fingerprint, identity)
         meta_key = PREFIX + dataset + '/batch.json'
         metadata, _, _ = store.get(meta_key)
         binding = {'dataset_id': dataset, 'source_dataset_id': source_dataset, 'as_of': requested,

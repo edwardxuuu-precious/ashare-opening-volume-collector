@@ -19,6 +19,39 @@ class ProjectionDailyTests(unittest.TestCase):
         return daily.run(store, as_of=AS_OF, max_seconds=120, workers=2, progress=None,
                          index_source_factory=UnavailableIndexSource, **kwargs)
 
+    def test_same_chip_digest_skips_screen_and_stocks_but_allows_real_index_recovery(self):
+        from test_golden_projection_indices import FictionalIndices
+        store = FakeStore()
+        screen_key = store.bind_screen()
+        initial = self.run_daily(store)
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            repeat = self.run_daily(store)
+        self.assertEqual(repeat['outcome'], 'ALREADY_COMMITTED')
+        self.assertEqual([call.args[0] for call in reads.call_args_list
+                          if call.args[0].startswith(daily.SOURCE_PREFIX)], [daily.SOURCE_MANIFEST])
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            recovered = daily.run(store, as_of=AS_OF, max_seconds=120, progress=None,
+                                  index_source_factory=lambda: FictionalIndices([], ()))
+        self.assertEqual(recovered['outcome'], 'COMMITTED')
+        self.assertNotEqual(recovered['index_source_dataset_id'], initial['index_source_dataset_id'])
+        self.assertNotEqual(recovered['dataset_id'], initial['dataset_id'])
+        self.assertEqual([call.args[0] for call in reads.call_args_list].count(screen_key), 1)
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            repeat = self.run_daily(store)
+        self.assertEqual(repeat['outcome'], 'ALREADY_COMMITTED')
+        self.assertNotIn(screen_key, [call.args[0] for call in reads.call_args_list])
+        self.assertEqual(repeat['index_source_attempts'], 0)
+
+    def test_corrupt_index_binding_cannot_satisfy_metadata_shortcut(self):
+        store = FakeStore()
+        store.bind_screen()
+        self.run_daily(store)
+        current = store.values[daily.PREFIX + 'manifest.json']
+        for field in ('dataset_id', 'index_source_dataset_id', 'index_symbols', 'index_total'):
+            with self.subTest(field=field), patch.dict(current, {field: None}):
+                with self.assertRaisesRegex(ValueError, 'PROJECTION_PUBLICATION_IDENTITY_CONFLICT'):
+                    self.run_daily(store)
+
     def test_complete_universe_published_and_same_input_is_idempotent(self):
         store = FakeStore()
         result = self.run_daily(store)

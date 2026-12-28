@@ -466,7 +466,33 @@ def dispatch_chips_once(event, s3, bucket, github_factory, now):
     if key in attempts:
         return {"dispatched": False, "reason": "chip_slot_already_claimed",
                 "as_of": work["as_of"], "auto_slot": work["auto_slot"]}
-    github = github_factory()
+    # The dispatcher cannot read chip data. On healthy days leave the two
+    # late checks to native cron; only the guard can decide publication,
+    # checkpoint and repair eligibility. Keep the watchdog for failed or
+    # uncertain primaries and incomplete collection.
+    day = work["as_of"]
+    primary = attempts.get("chips:" + day + ":primary", {})
+    target = (status.get("targets") or {}).get(day, {})
+    github = None
+    if (work["auto_slot"] != "primary" and target_complete(target, day)
+            and primary.get("state") == "submitted" and primary.get("as_of") == day
+            and primary.get("auto_slot") == "primary" and primary.get("runId")):
+        if primary.get("successfulRunId") != primary["runId"]:
+            github = github_factory()
+            try:
+                run = github.run(primary["runId"])
+            except (OSError, RuntimeError):
+                # A missing observation cannot prove success. The independent
+                # live-run check and conditional slot claim below still apply.
+                run = {}
+            if run.get("status") == "completed" and run.get("conclusion") == "success":
+                # Remember one observation instead of polling GitHub every five minutes.
+                primary["successfulRunId"] = primary["runId"]
+                save_state(s3, bucket, ledger, etag)
+        if primary.get("successfulRunId") == primary["runId"]:
+            return {"dispatched": False, "reason": "chip_native_catchup",
+                    "as_of": day, "auto_slot": work["auto_slot"]}
+    github = github or github_factory()
     if github.active(CHIP_WORKFLOW):
         return {"dispatched": False, "reason": "chip_run_active"}
     record = {"lastDispatchAt": iso(now), "state": "claimed", "automatic_origin": "aws-watchdog",

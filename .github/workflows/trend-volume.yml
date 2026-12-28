@@ -1,10 +1,7 @@
 name: Latest saved-session trend volume screen
 on:
   workflow_dispatch:
-  workflow_run:
-    workflows: [Daily whole-market chip estimates]
-    types: [completed]
-    branches: [main]
+  workflow_call:
   schedule:
     - cron: '40 13,18 * * 1-5'
 permissions:

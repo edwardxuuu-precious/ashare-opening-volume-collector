@@ -86,6 +86,21 @@ def validate_publication(value):
     return identity
 
 
+def catchup_due(source, publication):
+    """Route skipped scans using metadata only. Never attest to payload bytes here."""
+    identity = source_identity(source)
+    if publication is None:
+        return True
+    published = validate_publication(publication)
+    if publication['dataset_id'] == source['dataset_id']:
+        if publication['source'] != source:
+            raise ValueError('CONCENTRATION_PUBLICATION_SAME_DATASET_CONFLICT')
+        return False
+    if published == identity:
+        raise ValueError('CONCENTRATION_PUBLICATION_SAME_GENERATION_CONFLICT')
+    return published < identity
+
+
 def publication_decision(current, candidate):
     candidate_identity = validate_publication(candidate)
     if current is None:

@@ -132,6 +132,9 @@ def model_missing_count(manifest):
         missing = repair.get('model_missing_count')
         if type(missing) is not int or not 0 <= missing <= total or ready is not None and missing != total-ready:
             raise ValueError('INVALID_INPUT_REPAIR_COUNT')
+        historical = repair.get('historical_gap_count', 0)
+        if type(historical) is not int or not 0 <= historical <= missing:
+            raise ValueError('INVALID_HISTORICAL_GAP_COUNT')
         return missing
     # A legacy manifest without an explicit readiness count cannot establish a
     # repairable input gap. It is never inferred from UNKNOWN or coverage flags.
@@ -150,8 +153,22 @@ def valid_repair_marker(marker, day, now):
     generated = timestamp(marker.get('source_generated_at'), 'REPAIR_SOURCE_TIME')
     progress = timestamp(marker.get('collector_progress_at'), 'REPAIR_PROGRESS_TIME')
     claimed = timestamp(marker.get('claimed_at'), 'REPAIR_CLAIM_TIME')
-    if not generated < progress <= claimed <= now or any(t.astimezone(CN).date().isoformat() != day for t in (generated, progress, claimed)):
+    if (not generated < progress <= claimed <= now
+            or not valid_repair_time(claimed, day)
+            or not valid_input_time(generated, day, claimed) or not valid_input_time(progress, day, claimed)):
         raise ValueError('INVALID_REPAIR_MARKER_TIME')
+
+def valid_repair_time(claimed, day):
+    return (claimed.astimezone(CN).date().isoformat() == day
+            or automatic_window(claimed, 'overnight', day)['action'] == 'READY')
+
+
+def valid_input_time(stamp, day, now):
+    # An overnight wakeup still owns yesterday's target and repair marker.
+    local_day = stamp.astimezone(CN).date().isoformat()
+    return stamp <= now and (local_day == day or (
+        local_day == now.astimezone(CN).date().isoformat() and valid_repair_time(now, day)))
+
 
 def collector_progress(status, day, generated, now):
     if status is None: return None, 'COLLECTOR_PROGRESS_REQUIRED'
@@ -170,7 +187,7 @@ def collector_progress(status, day, generated, now):
     for name in ('publishedAt', 'fullyPublishedAt', 'firstPassCompletedAt'):
         if status.get(name) is None: continue
         stamp = timestamp(status[name], 'COLLECTOR_PROGRESS_TIME')
-        if stamp > now or stamp.astimezone(CN).date().isoformat() != day:
+        if not valid_input_time(stamp, day, now):
             raise ValueError('INVALID_COLLECTOR_PROGRESS_TIME')
         times.append(stamp)
     progress = max(times, default=None)
@@ -221,6 +238,58 @@ def adopted(manifest):
         and manifest.get('price_filter_rule') == 'NO_ABSOLUTE_PRICE_FILTER_V1'
         and manifest.get('price_position_rule') == 'CLOSE_GT_MEAN_COST_V2')
 
+def repair_decision(gate, now, manifest, collector_status=None, repair_marker=None):
+    missing = model_missing_count(manifest)
+    if not missing:
+        # Precision/basis UNKNOWN and unverified catalog coverage alone do
+        # not request another data acquisition or calculation.
+        return {**gate, 'action': 'SKIP', 'reason': 'TODAY_ALREADY_PUBLISHED'}
+    if (manifest.get('input_repair') or {}).get('historical_gap_count') == missing:
+        return {**gate, 'action': 'SKIP', 'reason': 'HISTORICAL_MODEL_INPUT_REQUIRED'}
+    if repair_marker is not None:
+        valid_repair_marker(repair_marker, gate['as_of'], now)
+        return {**gate, 'action': 'SKIP', 'reason': 'DAILY_MODEL_INPUT_REPAIR_ALREADY_ATTEMPTED'}
+    generated = timestamp(manifest.get('generated_at'), 'PUBLISHED_GENERATION_TIME')
+    if not valid_input_time(generated, gate['as_of'], now):
+        raise ValueError('INVALID_PUBLISHED_GENERATION_TIME')
+    progress, reason = collector_progress(collector_status, gate['as_of'], generated, now)
+    if progress is None: return {**gate, 'action': 'SKIP', 'reason': reason}
+    return {**gate, 'action': 'RUN', 'reason': reason, 'repair_key': repair_key(gate['as_of']),
+        'source_dataset_id': manifest['dataset_id'], 'source_generated_at': manifest['generated_at'],
+        'collector_progress_at': progress, 'model_missing_count': missing}
+
+def claim_input_repair(result, fetch, started, clock, claim):
+    # All wakeups compete for the same immutable daily claim, independently
+    # of the slot allowance reserved for a new scan or paused checkpoint.
+    day = result['as_of']
+    def budget():
+        now = clock()
+        if 'automatic_slot' in result:
+            valid = automatic_window(now, result['automatic_slot'], day)['action'] == 'READY'
+        else:
+            gate = time_gate(now)
+            valid = gate['as_of'] == day and gate['action'] == 'READY'
+        if not valid:
+            raise ValueError('DAY_OR_CLOCK_CHANGED_DURING_CLAIM')
+        return now, runtime_budget(started, now)
+
+    lease = fetch(LEASE)
+    now, _ = budget()
+    if active_lease(lease, now):
+        return {**result, 'action': 'SKIP', 'reason': 'CHIP_WRITER_ACTIVE', 'should_run': 'false', 'max_minutes': '0'}
+    if claim is None:
+        raise ValueError('REPAIR_CLAIM_REQUIRED')
+    attempt = {'schema': 'stock.chips.followup-repair.v1', 'as_of': day, 'attempts': 1,
+        'source_dataset_id': result['source_dataset_id'], 'source_generated_at': result['source_generated_at'],
+        'collector_progress_at': result['collector_progress_at'], 'model_missing_count': result['model_missing_count'],
+        'claimed_at': now.isoformat()}
+    if not claim(result['repair_key'], attempt):
+        return {**result, 'action': 'SKIP', 'reason': 'DAILY_MODEL_INPUT_REPAIR_CLAIM_CONFLICT',
+                'should_run': 'false', 'max_minutes': '0'}
+    _, minutes = budget()
+    return {**result, 'should_run': 'true', 'max_minutes': str(minutes)}
+
+
 def decide(now, manifest, lease, collector_status=None, repair_marker=None, *, chip_status=None):
     gate = time_gate(now)
     if gate['action'] != 'READY': return gate
@@ -236,22 +305,7 @@ def decide(now, manifest, lease, collector_status=None, repair_marker=None, *, c
             'automatic_slot': slot, 'slot_key': automatic_key(gate['as_of'], slot),
             'checkpoint_dataset_id': chip_status['dataset_id']}
     if published == gate['as_of'] and adopted(manifest):
-        missing = model_missing_count(manifest)
-        if not missing:
-            # Precision/basis UNKNOWN and unverified catalog coverage alone do
-            # not request another data acquisition or calculation.
-            return {**gate, 'action': 'SKIP', 'reason': 'TODAY_ALREADY_PUBLISHED'}
-        if repair_marker is not None:
-            valid_repair_marker(repair_marker, gate['as_of'], now)
-            return {**gate, 'action': 'SKIP', 'reason': 'DAILY_MODEL_INPUT_REPAIR_ALREADY_ATTEMPTED'}
-        generated = timestamp(manifest.get('generated_at'), 'PUBLISHED_GENERATION_TIME')
-        if generated > now or generated.astimezone(CN).date().isoformat() != gate['as_of']:
-            raise ValueError('INVALID_PUBLISHED_GENERATION_TIME')
-        progress, reason = collector_progress(collector_status, gate['as_of'], generated, now)
-        if progress is None: return {**gate, 'action': 'SKIP', 'reason': reason}
-        return {**gate, 'action': 'RUN', 'reason': reason, 'repair_key': repair_key(gate['as_of']),
-            'source_dataset_id': manifest['dataset_id'], 'source_generated_at': manifest['generated_at'],
-            'collector_progress_at': progress, 'model_missing_count': missing}
+        return repair_decision(gate, now, manifest, collector_status, repair_marker)
     return {**gate, 'action': 'RUN', 'reason': 'TODAY_NOT_PUBLISHED',
         'automatic_slot': slot, 'slot_key': automatic_key(gate['as_of'], slot)}
 
@@ -269,7 +323,8 @@ def run_guard(fetch, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep,
     status = None if active_lease(lease, now) else fetch(CHIP_STATUS)
     result = decide(clock(), manifest, lease, chip_status=status)
     if result['reason'] == 'COLLECTOR_PROGRESS_REQUIRED':
-        collector, marker = fetch(COLLECTOR_STATUS), fetch(repair_key(gate['as_of']))
+        marker = fetch(repair_key(gate['as_of']))
+        collector = fetch(COLLECTOR_STATUS) if marker is None else None
         now = clock(); result = decide(now, manifest, lease, collector, marker, chip_status=status)
     if result['as_of'] != gate['as_of']: raise ValueError('DAY_CHANGED_DURING_GUARD')
     minutes = compute_minutes(started, now)
@@ -299,27 +354,7 @@ def run_guard(fetch, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep,
                 raise ValueError('AUTOMATIC_SLOT_CHANGED_DURING_CLAIM')
             minutes = runtime_budget(started, now)
     if result.get('repair_key') and result['action'] == 'RUN':
-        # Recheck the writer after reading collector progress, before consuming
-        # the one daily attempt. A competing guard is resolved by marker CAS.
-        lease = fetch(LEASE); now = clock()
-        result = decide(now, manifest, lease, collector, marker, chip_status=status)
-        if now < started or result['as_of'] != gate['as_of']: raise ValueError('DAY_OR_CLOCK_CHANGED_DURING_GUARD')
-        minutes = compute_minutes(started, now)
-        if result['action'] == 'RUN':
-            if minutes < 2: raise ValueError('FOLLOWUP_BUDGET_EXHAUSTED')
-            if claim is None: raise ValueError('REPAIR_CLAIM_REQUIRED')
-            attempt = {'schema': 'stock.chips.followup-repair.v1', 'as_of': result['as_of'], 'attempts': 1,
-                'source_dataset_id': result['source_dataset_id'], 'source_generated_at': result['source_generated_at'],
-                'collector_progress_at': result['collector_progress_at'], 'model_missing_count': result['model_missing_count'],
-                'claimed_at': now.isoformat()}
-            if not claim(result['repair_key'], attempt):
-                result = {**result, 'action': 'SKIP', 'reason': 'DAILY_MODEL_INPUT_REPAIR_CLAIM_CONFLICT'}
-            else:
-                now = clock()
-                if now < started or time_gate(now)['as_of'] != gate['as_of'] or time_gate(now)['action'] != 'READY':
-                    raise ValueError('DAY_OR_CLOCK_CHANGED_DURING_CLAIM')
-                minutes = compute_minutes(started, now)
-                if minutes < 2: raise ValueError('FOLLOWUP_BUDGET_EXHAUSTED_AFTER_CLAIM')
+        return claim_input_repair({**result, 'wait_seconds': waited}, fetch, started, clock, claim)
     return {**result, 'should_run': 'true' if result['action'] == 'RUN' else 'false',
             'max_minutes': str(minutes if result['action'] == 'RUN' else 0), 'wait_seconds': waited}
 
@@ -377,9 +412,10 @@ def run_automatic_guard(fetch, slot, target=None, *, clock=lambda: datetime.now(
         raise ValueError('FUTURE_PUBLICATION')
     if active_lease(lease, now):
         return {**gate, 'action': 'SKIP', 'reason': 'CHIP_WRITER_ACTIVE', 'should_run': 'false', 'max_minutes': '0'}
-    if (published == gate['as_of'] and adopted(manifest)
-        and model_missing_count(manifest) == 0
-        and manifest.get('execution_identity') == implementation_identity()):
+    same_day = published == gate['as_of'] and adopted(manifest)
+    missing = model_missing_count(manifest) if same_day else None
+    current = same_day and manifest.get('execution_identity') == implementation_identity()
+    if current and missing == 0:
         return {**gate, 'action': 'SKIP', 'reason': 'AUTOMATIC_TARGET_ALREADY_COMPLETE',
             'should_run': 'false', 'max_minutes': '0'}
     status = fetch(CHIP_STATUS)
@@ -387,6 +423,15 @@ def run_automatic_guard(fetch, slot, target=None, *, clock=lambda: datetime.now(
         return {**gate, 'action': 'SKIP', 'reason': 'WORKER_CLEANUP_NOT_CONFIRMED',
             'should_run': 'false', 'max_minutes': '0'}
     pending = checkpoint_pending(status, gate['as_of'], clock(), manifest)
+    if current and not pending:
+        result = repair_decision(gate, clock(), manifest)
+        if result['reason'] == 'COLLECTOR_PROGRESS_REQUIRED':
+            marker = fetch(repair_key(gate['as_of']))
+            collector = fetch(COLLECTOR_STATUS) if marker is None else None
+            result = repair_decision(gate, clock(), manifest, collector, marker)
+        if result['action'] == 'SKIP':
+            return {**result, 'should_run': 'false', 'max_minutes': '0'}
+        return claim_input_repair(result, fetch, started, clock, claim)
     key = automatic_key(gate['as_of'], slot)
     existing = fetch(key)
     now = clock()
@@ -418,6 +463,18 @@ def verify_publication(manifest, as_of):
         raise ValueError('CURRENT_DAILY_PUBLICATION_NOT_COMMITTED')
     return {'as_of': as_of, 'dataset_id': manifest['dataset_id'], 'publication_verified': True}
 
+
+def concentration_due(result, manifest, fetch):
+    if result['should_run'] == 'true':
+        return True
+    if (manifest is None or manifest_day(manifest) != result['as_of']
+            or result['reason'] in ('CHIP_WRITER_ACTIVE', 'WORKER_CLEANUP_NOT_CONFIRMED',
+                                    'AUTOMATIC_SLOT_CLAIM_CONFLICT', 'DAILY_MODEL_INPUT_REPAIR_CLAIM_CONFLICT')):
+        return False
+    from backend.chips.concentration_publication import PUBLICATION, catchup_due
+    return catchup_due(manifest, fetch(PUBLICATION))
+
+
 def main():
     parser = argparse.ArgumentParser(); parser.add_argument('--verify-as-of'); args = parser.parse_args()
     event_name = os.environ.get('GITHUB_EVENT_NAME')
@@ -444,7 +501,13 @@ def main():
     import boto3
     from botocore.config import Config
     client = boto3.client('s3', config=Config(connect_timeout=7, read_timeout=25, retries={'total_max_attempts': 2}))
-    fetch = lambda key: read_metadata(client, os.environ['STOCK_BUCKET'], key)
+    manifest = None
+    def fetch(key):
+        nonlocal manifest
+        value = read_metadata(client, os.environ['STOCK_BUCKET'], key)
+        if key == MANIFEST:
+            manifest = value
+        return value
     if args.verify_as_of: result = verify_publication(fetch(MANIFEST), args.verify_as_of)
     else:
         def claim(key, marker):
@@ -452,8 +515,10 @@ def main():
             return operation(client, os.environ['STOCK_BUCKET'], key, marker)
         result = (run_guard(fetch, claim=claim) if event_name == 'workflow_run' else
             run_automatic_guard(fetch, slot, target, claim=claim, trigger=trigger))
+        result['concentration_due'] = 'true' if concentration_due(result, manifest, fetch) else 'false'
         with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
-            for key in ('should_run', 'as_of', 'max_minutes', 'reason'): output.write(key+'='+result[key]+'\n')
+            for key in ('should_run', 'as_of', 'max_minutes', 'reason', 'concentration_due'):
+                output.write(key+'='+result[key]+'\n')
     print(json.dumps(result, separators=(',', ':')))
 
 if __name__ == '__main__': main()

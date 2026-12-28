@@ -152,6 +152,12 @@ class ActionsPackagingTests(unittest.TestCase):
             for name in ('chips.yml', 'golden.yml', 'golden-projection.yml', 'trend-volume.yml'):
                 self.assertIn("github.event.workflow_run.conclusion == 'success'",
                               (out/'.github/workflows'/name).read_text())
+            chips = (out/'.github/workflows/chips.yml').read_text()
+            for name in ('golden.yml', 'golden-projection.yml', 'trend-volume.yml'):
+                self.assertIn('uses: ./.github/workflows/' + name, chips)
+                child = (out/'.github/workflows'/name).read_text()
+                self.assertIn('  workflow_call:', child)
+                self.assertNotIn('  workflow_run:', child)
             for name in PUBLIC_WORKFLOWS:
                 self.assertEqual((out/'.github/workflows'/name).read_bytes(),
                                  (root/'.github/workflows'/name).read_bytes())

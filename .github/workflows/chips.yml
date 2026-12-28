@@ -31,11 +31,13 @@ on:
     branches: [main]
 permissions:
   contents: read
-concurrency:
-  group: stock-chip-writer
-  cancel-in-progress: false
 jobs:
   chips:
+    concurrency:
+      group: stock-chip-writer
+      cancel-in-progress: false
+    outputs:
+      published: ${{ steps.source.outputs.published }}
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && inputs.automatic_origin == '') || vars.DISABLE_CHIPS_UPDATE != 'true') &&
@@ -119,7 +121,12 @@ jobs:
           fi
       - name: Derive only 20-day and longer concentration groups from the published scan
         id: concentration
-        if: ${{ !cancelled() && inputs.mode != 'probe' && steps.checkout.outcome == 'success' && steps.runtime.outcome == 'success' && steps.dependencies.outcome == 'success' && steps.credentials.outcome == 'success' }}
+        if: >-
+          ${{ !cancelled() && inputs.mode != 'probe' &&
+          steps.checkout.outcome == 'success' && steps.runtime.outcome == 'success' &&
+          steps.dependencies.outcome == 'success' && steps.credentials.outcome == 'success' &&
+          (inputs.mode == 'derive' || (github.event_name == 'workflow_dispatch' && inputs.automatic_origin == '') ||
+          steps.followup.outputs.concentration_due == 'true') }}
         timeout-minutes: 21
         shell: bash
         run: |
@@ -155,3 +162,27 @@ jobs:
       - name: Bounded source health check
         if: inputs.mode == 'probe'
         run: python -m backend.chips.probe
+
+  golden-projection:
+    needs: chips
+    if: needs.chips.result == 'success' && needs.chips.outputs.published == 'true' && vars.DISABLE_GOLDEN_PROJECTION_UPDATE != 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/golden-projection.yml
+
+  trend-volume:
+    needs: chips
+    if: needs.chips.result == 'success' && needs.chips.outputs.published == 'true' && vars.DISABLE_TREND_VOLUME_UPDATE != 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/trend-volume.yml
+
+  golden:
+    needs: chips
+    if: needs.chips.result == 'success' && needs.chips.outputs.published == 'true' && vars.DISABLE_GOLDEN_UPDATE != 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/golden.yml
