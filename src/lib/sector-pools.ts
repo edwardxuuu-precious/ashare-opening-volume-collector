@@ -237,22 +237,127 @@ export function loadStoredPools(
   }
 }
 
-export function saveStoredPools(pools: readonly SectorPool[]): void {
-  if (typeof window === 'undefined') return;
+export function saveStoredPools(pools: readonly SectorPool[]): boolean {
+  if (typeof window === 'undefined') return false;
   try {
     window.localStorage.setItem(SECTOR_POOLS_STORAGE_KEY, JSON.stringify(pools));
+    return true;
   } catch {
-    // Ignore storage quota or private-mode failures.
+    return false;
   }
 }
 
-export function resetStoredPools(): readonly SectorPool[] {
+export function exportPoolsJson(pools: readonly SectorPool[]): string {
+  return JSON.stringify(
+    {
+      schema: 'stock.sectors.pools.v1',
+      pools: pools.map((p) => ({
+        id: p.id,
+        name: p.name,
+        role: p.role,
+        description: p.description,
+        codes: [...p.codes],
+        custom: Boolean(p.custom),
+      })),
+    },
+    null,
+    2,
+  );
+}
+
+export function importPoolsJson(
+  rawText: string,
+  validCodes?: ReadonlySet<string>,
+): { ok: true; pools: readonly SectorPool[] } | { ok: false; error: string } {
+  try {
+    const parsed: unknown = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return {
+        ok: false,
+        error: '导入 JSON 必须为包含 schema 与 pools 字段的对象。',
+      };
+    const root = parsed as Record<string, unknown>;
+    if (root.schema !== 'stock.sectors.pools.v1')
+      return {
+        ok: false,
+        error: 'JSON schema 版本不匹配（期望 stock.sectors.pools.v1）。',
+      };
+    if (!Array.isArray(root.pools) || root.pools.length === 0)
+      return { ok: false, error: 'JSON 中未找到非空的 pools 数组。' };
+
+    const validated: SectorPool[] = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < root.pools.length; i++) {
+      const item = root.pools[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item))
+        return { ok: false, error: `第 ${i + 1} 个板块条目格式无效。` };
+      const obj = item as Record<string, unknown>;
+      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+      const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+      if (!id || !name)
+        return { ok: false, error: `第 ${i + 1} 个板块缺少有效的 id 或 name。` };
+      if (seenIds.has(id))
+        return { ok: false, error: `板块 id 重复：${id}。` };
+      if (obj.role !== 'core' && obj.role !== 'hedge')
+        return {
+          ok: false,
+          error: `板块「${name}」的 role 无效（仅允许 core 或 hedge）。`,
+        };
+      if (!Array.isArray(obj.codes) || obj.codes.length === 0)
+        return { ok: false, error: `板块「${name}」缺少非空 codes 数组。` };
+      const description =
+        typeof obj.description === 'string' ? obj.description.trim() : '';
+      const codes: string[] = [];
+      const seenCode = new Set<string>();
+      for (const rawCode of obj.codes) {
+        if (typeof rawCode !== 'string')
+          return { ok: false, error: `板块「${name}」存在非字符串代码。` };
+        const code = rawCode.trim();
+        if (!/^\d{6}$/.test(code))
+          return { ok: false, error: `板块「${name}」存在非法 6 位代码：${code}。` };
+        if (validCodes && !validCodes.has(code))
+          return {
+            ok: false,
+            error: `板块「${name}」包含不在已发布清单中的代码：${code}。`,
+          };
+        if (!seenCode.has(code)) {
+          seenCode.add(code);
+          codes.push(code);
+        }
+      }
+      seenIds.add(id);
+      validated.push({
+        id,
+        name: name.slice(0, 32),
+        role: obj.role,
+        description: description.slice(0, 100),
+        codes,
+        custom: Boolean(obj.custom),
+      });
+    }
+    if (!validated.some((p) => p.role === 'core'))
+      return { ok: false, error: '导入配置中至少需要包含 1 个核心板块（role=core）。' };
+    if (!validated.some((p) => p.role === 'hedge')) {
+      const defaultHedge = DEFAULT_SECTOR_POOLS.find((p) => p.role === 'hedge');
+      if (defaultHedge) validated.push(defaultHedge);
+    }
+    return { ok: true, pools: validated };
+  } catch {
+    return { ok: false, error: 'JSON 格式无法解析，请检查内容。' };
+  }
+}
+
+export function resetStoredPools(): {
+  readonly ok: boolean;
+  readonly pools: readonly SectorPool[];
+} {
+  let ok = true;
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.removeItem(SECTOR_POOLS_STORAGE_KEY);
     } catch {
-      // Ignore storage errors.
+      ok = false;
     }
   }
-  return DEFAULT_SECTOR_POOLS;
+  return { ok, pools: DEFAULT_SECTOR_POOLS };
 }

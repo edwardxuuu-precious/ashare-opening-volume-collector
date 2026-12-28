@@ -59,6 +59,139 @@
   cursor: pointer;
 }
 
+/* Macro Gate Bar */
+.sec-macro {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  background: var(--ui-sidebar);
+}
+.sec-macro-open {
+  border-left: 4px solid #1f7a6e;
+  background: #f2faf8;
+}
+.sec-macro-cautious {
+  border-left: 4px solid #c98a1c;
+  background: #fffaf0;
+}
+.sec-macro-defensive {
+  border-left: 4px solid #c94736;
+  background: #fdf6f5;
+}
+.sec-macro-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.sec-macro-head strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.sec-macro-head small,
+.sec-sync-note {
+  display: block;
+  font-size: 11px;
+  color: var(--ui-muted);
+  margin-top: 2px;
+}
+.sec-macro-pill {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.sec-macro-pill-open {
+  background: #d8f2eb;
+  color: #146352;
+}
+.sec-macro-pill-cautious {
+  background: #fcebc8;
+  color: #8a540e;
+}
+.sec-macro-pill-defensive {
+  background: #fde5e2;
+  color: #a92d1f;
+}
+.sec-macro-indices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sec-index-chip {
+  display: grid;
+  gap: 2px;
+  padding: 6px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  background: var(--ui-background);
+  text-decoration: none;
+  color: var(--ui-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.sec-index-chip:hover {
+  border-color: var(--ui-accent);
+  background: var(--ui-selected);
+}
+.sec-index-chip > div {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.sec-index-chip small {
+  font-size: 10px;
+  color: var(--ui-muted);
+}
+.sec-chip-stale {
+  opacity: 0.72;
+  border-style: dashed;
+}
+.sec-row-stale {
+  background: #fafbfc;
+  opacity: 0.85;
+}
+.sec-floor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+  background: var(--ui-sidebar);
+  font-size: 11px;
+  color: var(--ui-muted);
+}
+.sec-manager-io {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ui-border);
+  display: grid;
+  gap: 8px;
+}
+.sec-manager-io label {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ui-muted);
+}
+.sec-manager-io textarea {
+  font: 11px/1.4 monospace;
+  padding: 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-control);
+  background: var(--ui-background);
+  color: var(--ui-text);
+}
+
 /* Hedge Barometer Strip */
 .sec-hedge {
   border: 1px solid var(--ui-border);

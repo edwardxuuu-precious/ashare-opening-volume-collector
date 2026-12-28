@@ -29,7 +29,7 @@ function progress(v:unknown):Progress{const x=v as Progress;if(!x||!Number.isSaf
 export default function ChipsPage(){
   const [manifest,setManifest]=useState<MarketManifest|null>(null),[rows,setRows]=useState<MarketScreenRow[]|null>(null),[run,setRun]=useState<Progress|null>(null);
   const [code,setCode]=useState(''),[stock,setStock]=useState<MarketStock|null>(null),[error,setError]=useState(''),[detailError,setDetailError]=useState('');
-  const [filter,setFilter]=useState<MarketState|'ALL'>('PASS'),[search,setSearch]=useState(''),[page,setPage]=useState(0),[loaded,setLoaded]=useState(false),[statusError,setStatusError]=useState('');
+  const [filter,setFilter]=useState<MarketState|'ABOVE_COST'|'ALL'>('PASS'),[search,setSearch]=useState(''),[page,setPage]=useState(0),[loaded,setLoaded]=useState(false),[statusError,setStatusError]=useState('');
   const [loadingStage,setLoadingStage]=useState<'manifest'|'screening'>('manifest');
   const [historyDate,setHistoryDate]=useState<string|null>(null),[chartPeriod,setChartPeriod]=useState(120),[detailReload,setDetailReload]=useState(0);
   const listArea=useRef<HTMLDivElement>(null);
@@ -78,7 +78,8 @@ export default function ChipsPage(){
     return()=>{active=false;lease.release();};
   },[code,preload,detailReload]);
   const screenCounts=useMemo(()=>chipScreenCounts(rows??[]),[rows]);
-  const matched=useMemo(()=>(rows??[]).filter(r=>(filter==='ALL'||chipScreenState(r)===filter)&&stockListMatches(search,r.name,r.security_id)),[rows,filter,search]),shown=matched.slice(page*60,(page+1)*60);
+  const aboveCostCount=useMemo(()=>(rows??[]).filter(r=>r.chip_status==='READY'&&r.above_mean_cost_status==='PASS').length,[rows]);
+  const matched=useMemo(()=>(rows??[]).filter(r=>(filter==='ALL'||(filter==='ABOVE_COST'?r.chip_status==='READY'&&r.above_mean_cost_status==='PASS':chipScreenState(r)===filter))&&stockListMatches(search,r.name,r.security_id)),[rows,filter,search]),shown=matched.slice(page*60,(page+1)*60);
   const stockIndex=matched.findIndex(r=>r.security_id===code);
   const neighbors=useMemo(()=>neighboringChipStocks(matched.map(r=>r.security_id),code),[matched,code]);
   useEffect(()=>{if(stockIndex>=0)setPage(Math.floor(stockIndex/60));},[code,stockIndex,matched]);
@@ -106,7 +107,7 @@ export default function ChipsPage(){
     <WorkbenchPageBar title="每日筹码筛选" date={manifest?.as_of} status={run?.state==='RUNNING'?'新结果计算中':undefined} explanation={{label:'筛选条件',content:<><ol><li><b>近期涨停</b><p>近10个交易日至少一次收盘涨停。</p></li><li><b>成本位置</b><p>筛选日收盘高于当日平均成本。</p></li><li><b>顶格稳定</b><p>固定顶格区偏移≤1%，原区占比保留≥90%。</p></li></ol><p>三项同时满足入选。行情不复权，模型系数2；完整口径见图表下方“计算与数据说明”。</p></>}}><SiteLink href="/chips/calibration">历史校准</SiteLink></WorkbenchPageBar>
     <WorkbenchShell contentClassName="cw-workspace chip-detail" sidebar={
       <aside className="cw-sidebar wb-sidebar" aria-label="每日筛选结果">
-        <WorkbenchListHeader count={manifest?matched.length:null} ready={!!manifest} search={{label:'查找股票',value:search,onChange:value=>{setSearch(value);setPage(0);}}} filters={(['PASS','FAIL','UNKNOWN','ALL'] as const).map(k=>({id:k,label:k==='PASS'?'当日入选':k==='ALL'?'全部':k==='UNKNOWN'?'数据不足':'未满足',count:manifest?(k==='ALL'?manifest.universe_total:screenCounts[k]):null,active:filter===k,onSelect:()=>{setFilter(k);setPage(0);}}))}/>
+        <WorkbenchListHeader count={manifest?matched.length:null} ready={!!manifest} search={{label:'查找股票',value:search,onChange:value=>{setSearch(value);setPage(0);}}} filters={(['PASS','ABOVE_COST','FAIL','UNKNOWN','ALL'] as const).map(k=>({id:k,label:k==='PASS'?'当日入选':k==='ABOVE_COST'?'成本线上':k==='ALL'?'全部':k==='UNKNOWN'?'数据不足':'未满足',count:manifest?(k==='ALL'?manifest.universe_total:k==='ABOVE_COST'?aboveCostCount:screenCounts[k]):null,active:filter===k,onSelect:()=>{setFilter(k);setPage(0);}}))}/>
         <div className="cw-stock-list wb-stock-list" ref={listArea}>
           {shown.map(r=>{return <button key={r.security_id} className="cw-stock-row wb-stock-row" type="button" aria-label={`${r.name} ${r.security_id}`} aria-pressed={r.security_id===code} data-stock-code={r.security_id} data-stock-key={r.security_id} onClick={()=>selectStock(r.security_id)} onPointerEnter={e=>{if(e.pointerType==='mouse'&&r.security_id!==code)intent?.hover(r.security_id);}} onPointerLeave={()=>intent?.cancelHover(r.security_id)}>
             <span className="cw-stock-line"><strong>{r.name}</strong><span className="cw-stock-price">{r.close_cny===null?'待核实':chipNumber(r.close_cny).toFixed(2)}</span></span>
@@ -125,7 +126,7 @@ export default function ChipsPage(){
           <ChipStockHistory key={`${code}-${manifest!.dataset_id}`} stock={selectedStock} previousDate={manifest!.previous_date} initialDate={historyDate} onDateChange={setHistoryDate} preload={preload} workbench screeningRow={selectedRow} periodValue={chartPeriod} onPeriodChange={setChartPeriod}/>
           {!current&&<p className="cw-notice">该股筹码暂不可用：{detailReasons.map(chipReason).join('；')}</p>}
           {detailReasons.length>0&&<details className="cw-data-notes"><summary>个股数据说明（{detailReasons.length}）</summary><p>{detailReasons.map(chipReason).join('；')}</p></details>}
-          <div className="cw-detail-footer"><span className="chip-stock-position">{stockIndex>=0?`当前名单第${stockIndex+1}/${matched.length}只${stockIndex===0?' · 首只':stockIndex===matched.length-1?' · 末只':''}`:'当前股票不在所选名单中'}</span><button className="chip-site-link" onClick={()=>{intent?.clear();selectedCode.current='';setCode('');setHistoryDate(null);}}>清除选择</button></div>
+          <div className="cw-detail-footer"><span className="chip-stock-position">{stockIndex>=0?`当前名单第${stockIndex+1}/${matched.length}只${stockIndex===0?' · 首只':stockIndex===matched.length-1?' · 末只':''}`:'当前股票不在所选名单中'}</span><SiteLink className="chip-site-link" href={`/golden/video-space?code=${code}`}>视频空间图</SiteLink><button className="chip-site-link" onClick={()=>{intent?.clear();selectedCode.current='';setCode('');setHistoryDate(null);}}>清除选择</button></div>
 
         </>}
         {(error||statusError)&&manifest&&<p className="cw-coverage-warning" role="alert">{[error,statusError].filter(Boolean).join('；')}</p>}

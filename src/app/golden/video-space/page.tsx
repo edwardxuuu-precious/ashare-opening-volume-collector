@@ -6,6 +6,9 @@ import { SiteLink } from '@/components/site-router';
 import { WorkbenchPageBar } from '@/components/workbench';
 import { VideoSpaceChart } from '@/components/video-space-chart';
 import {
+  computeTechnicalSnapshot,
+} from '@/lib/technical-overlays';
+import {
   AUTO_DATASET,
   ETF_DATASET,
   FROZEN_DATASET,
@@ -256,6 +259,15 @@ function Observation({
   onTogglePercentLines,
   showFibLines,
   onToggleFibLines,
+  showMaLines,
+  onToggleMaLines,
+  showBoll,
+  onToggleBoll,
+  showTrendline,
+  onToggleTrendline,
+  showLinearCompare,
+  onToggleLinearCompare,
+  onSelectDate,
 }: {
   parent: VideoObservation | null;
   rootContext: VideoObservation | null;
@@ -273,6 +285,15 @@ function Observation({
   onTogglePercentLines: () => void;
   showFibLines: boolean;
   onToggleFibLines: () => void;
+  showMaLines: boolean;
+  onToggleMaLines: () => void;
+  showBoll: boolean;
+  onToggleBoll: () => void;
+  showTrendline: boolean;
+  onToggleTrendline: () => void;
+  showLinearCompare: boolean;
+  onToggleLinearCompare: () => void;
+  onSelectDate: (date: string) => void;
 }) {
   const o = observation,
     lines = o.spaceLines.some((l) => l.k === o.reference.k)
@@ -280,6 +301,7 @@ function Observation({
       : [o.reference, ...o.spaceLines];
   const structure = analyzeDayStructure(o);
   const volume = computeVolumeMetrics(stock.history, o.date);
+  const tech = computeTechnicalSnapshot(stock.history, o.date);
   const volBadgeText =
     volume.signal === 'SURGE_3X'
       ? '≥3× 巨量异动'
@@ -291,14 +313,27 @@ function Observation({
             ? '≤0.83× 关键缩量'
             : volume.gentleExpand
               ? '近5日温和放量'
-              : '常规量能';
+              : volume.signal === 'UNKNOWN'
+                ? '量能待核'
+                : '常规量能';
+  const effLabel =
+    structure.effectiveKStatus === 'CROSS'
+      ? '跨线有效K'
+      : structure.effectiveKStatus === 'TOUCH'
+        ? '触线有效K'
+        : structure.effectiveKStatus === 'NEAR'
+          ? '贴线观察（±0.5%）'
+          : '无效K（悬浮区·不盲补）';
   return (
     <>
       {o.risingExtended && (
         <output className="vs-rising-note">
-          <strong>上涨延展态</strong> · 原根平台已于 {o.risingExtended.retiredAt}{' '}
-          向上突破退役；在新高平台确认前，继续沿原大格向负 k 延展（B(-1) 1楼顶 / B(-2)
-          2楼顶 / B(-3) 3楼顶 为“盖三层楼”参考）。
+          <strong>
+            {o.risingExtended.aboveRootHigh ? '上涨延展态' : '退役后延续对照'}
+          </strong>{' '}
+          · 原根平台已于 {o.risingExtended.retiredAt} 向上突破退役（按 T-1
+          已完成收盘判定，无当日收盘前瞻）；在新高平台确认前，沿退役前主尺向负 k
+          延展（B(-1) 1楼顶 / B(-2) 2楼顶 / B(-3) 3楼顶）。
         </output>
       )}
       <div className="vs-quote">
@@ -320,9 +355,16 @@ function Observation({
         </dl>
         <div className="vs-signal-strip" aria-label="当日空间与量能结构">
           <span
-            className={`vs-pill ${structure.isEffectiveK ? 'vs-pill-accent' : 'vs-pill-warn'}`}
+            className={`vs-pill ${
+              structure.effectiveKStatus === 'CROSS' ||
+              structure.effectiveKStatus === 'TOUCH'
+                ? 'vs-pill-accent'
+                : structure.effectiveKStatus === 'NEAR'
+                  ? 'vs-pill-neutral'
+                  : 'vs-pill-warn'
+            }`}
           >
-            {structure.isEffectiveK ? '有效K（触/跨线）' : '无效K（悬浮区·不盲补）'}
+            {effLabel}
           </span>
           <span
             className={`vs-pill ${structure.amplitudeClass === 'WIDE' ? 'vs-pill-good' : 'vs-pill-muted'}`}
@@ -341,7 +383,7 @@ function Observation({
             }`}
           >
             量比 昨{volume.ratio1d !== null ? `${volume.ratio1d.toFixed(2)}×` : '—'} ·
-            5日均{volume.ratioMa5 !== null ? `${volume.ratioMa5.toFixed(2)}×` : '—'} ·{' '}
+            前5日均{volume.ratioMa5 !== null ? `${volume.ratioMa5.toFixed(2)}×` : '—'} ·{' '}
             {volBadgeText}
             {volume.gentleExpand &&
             volume.signal !== 'NORMAL' &&
@@ -349,6 +391,52 @@ function Observation({
               ? ' · 5日温和放量'
               : ''}
           </span>
+          {tech.turnoverPct !== null && (
+            <span
+              className={`vs-pill ${
+                tech.turnoverTier === 'ACTIVE'
+                  ? 'vs-pill-good'
+                  : tech.turnoverTier === 'DEAD'
+                    ? 'vs-pill-warn'
+                    : 'vs-pill-neutral'
+              }`}
+            >
+              换手 {tech.turnoverPct.toFixed(2)}%
+              {tech.turnoverTier === 'ACTIVE'
+                ? '（活跃）'
+                : tech.turnoverTier === 'DEAD'
+                  ? '（<1%偏冷）'
+                  : ''}
+            </span>
+          )}
+          {tech.boll3xBreakout && (
+            <span className="vs-pill vs-pill-surge">BOLL上轨 + ≥3×量突破</span>
+          )}
+          {tech.pullback.matched && (
+            <span className="vs-pill vs-pill-good">
+              放量突破后缩量回踩（{tech.pullback.breakoutDate?.slice(5)}启动 · 缩至
+              {((tech.pullback.shrinkVsBreakout ?? 0) * 100).toFixed(0)}%）
+            </span>
+          )}
+          {tech.trendline && (
+            <span
+              className={`vs-pill ${
+                tech.trendline.status === 'BREAKOUT' ||
+                tech.trendline.status === 'PULLBACK_TEST'
+                  ? 'vs-pill-accent'
+                  : 'vs-pill-neutral'
+              }`}
+            >
+              阴线上影趋势线 {money(tech.trendline.currentPrice)} ·{' '}
+              {tech.trendline.status === 'BREAKOUT'
+                ? '今日突破'
+                : tech.trendline.status === 'PULLBACK_TEST'
+                  ? '突破回踩测试'
+                  : tech.trendline.status === 'ABOVE'
+                    ? '线上运行'
+                    : '线下压制'}
+            </span>
+          )}
           <span className="vs-pill vs-pill-neutral">
             开收：{structure.openConfirmLabel} · {structure.pokeStatus}
           </span>
@@ -422,7 +510,7 @@ function Observation({
               checked={showPercentLines}
               onChange={onTogglePercentLines}
             />
-            25/33.3/66.6/75%细线
+            25/33.3/66.6/75%
           </label>
           <label className="vs-check">
             <input
@@ -430,7 +518,39 @@ function Observation({
               checked={showFibLines}
               onChange={onToggleFibLines}
             />
-            38.2/61.8%黄金线
+            38.2/61.8%
+          </label>
+          <label className="vs-check">
+            <input
+              type="checkbox"
+              checked={showMaLines}
+              onChange={onToggleMaLines}
+            />
+            MA5/10
+          </label>
+          <label className="vs-check">
+            <input
+              type="checkbox"
+              checked={showBoll}
+              onChange={onToggleBoll}
+            />
+            BOLL(20)
+          </label>
+          <label className="vs-check">
+            <input
+              type="checkbox"
+              checked={showTrendline}
+              onChange={onToggleTrendline}
+            />
+            阴线上影趋势线
+          </label>
+          <label className="vs-check">
+            <input
+              type="checkbox"
+              checked={showLinearCompare}
+              onChange={onToggleLinearCompare}
+            />
+            线性对照
           </label>
           <button onClick={onExpand} aria-pressed={expanded}>
             {expanded
@@ -448,6 +568,11 @@ function Observation({
         overlays={overlays}
         showPercentLines={showPercentLines}
         showFibLines={showFibLines}
+        showMaLines={showMaLines}
+        showBoll={showBoll}
+        showTrendline={showTrendline}
+        showLinearCompare={showLinearCompare}
+        onSelectDate={onSelectDate}
       />
       <h3>同线开收核对</h3>
       <LineTable
@@ -1177,6 +1302,10 @@ export default function VideoSpacePage() {
     [expanded, setExpanded] = useState(false),
     [showPercentLines, setShowPercentLines] = useState(false),
     [showFibLines, setShowFibLines] = useState(false),
+    [showMaLines, setShowMaLines] = useState(false),
+    [showBoll, setShowBoll] = useState(false),
+    [showTrendline, setShowTrendline] = useState(false),
+    [showLinearCompare, setShowLinearCompare] = useState(false),
     [rulerMode, setRulerMode] = useState<'fixed' | 'auto' | 'layers' | 'rule'>(
       'rule',
     ),
@@ -1865,6 +1994,15 @@ export default function VideoSpacePage() {
               onTogglePercentLines={() => setShowPercentLines((v) => !v)}
               showFibLines={showFibLines}
               onToggleFibLines={() => setShowFibLines((v) => !v)}
+              showMaLines={showMaLines}
+              onToggleMaLines={() => setShowMaLines((v) => !v)}
+              showBoll={showBoll}
+              onToggleBoll={() => setShowBoll((v) => !v)}
+              showTrendline={showTrendline}
+              onToggleTrendline={() => setShowTrendline((v) => !v)}
+              showLinearCompare={showLinearCompare}
+              onToggleLinearCompare={() => setShowLinearCompare((v) => !v)}
+              onSelectDate={(nextDate) => setDate(nextDate)}
             />
           )}
           {stock && (

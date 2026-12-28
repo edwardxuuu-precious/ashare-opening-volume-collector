@@ -297,7 +297,18 @@
 .vs-chart svg {
   display: block;
   width: 100%;
-  height: 430px;
+  height: 438px;
+}
+.vs-readout-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.vs-jump-date {
+  padding: 4px 10px;
+  font-size: 11px;
 }
 .vs-chart-toggles {
   display: flex;

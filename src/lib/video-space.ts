@@ -290,6 +290,8 @@ export type VideoBar = {
   readonly low: string;
   readonly close: string;
   readonly volume_shares: string;
+  readonly amount_cny?: string;
+  readonly turnover_percent?: string;
 };
 export type VideoManifest = {
   readonly dataset: string;
@@ -412,8 +414,11 @@ export type VideoObservation =
         readonly retiredAt: string;
         readonly rootId: string;
         readonly previousMainId: string;
+        readonly aboveRootHigh: boolean;
       };
     };
+
+export type EffectiveKStatus = 'CROSS' | 'TOUCH' | 'NEAR' | 'FLOATING';
 
 export type VolumeSignal =
   | 'SURGE_3X'
@@ -425,7 +430,7 @@ export type VolumeSignal =
 
 export type VolumeMetrics = {
   readonly date: string;
-  readonly volume: number;
+  readonly volume: number | null;
   readonly prevVolume: number | null;
   readonly ratio1d: number | null;
   readonly ma5Volume: number | null;
@@ -437,6 +442,7 @@ export type VolumeMetrics = {
 
 export type DayStructureReadout = {
   readonly isEffectiveK: boolean;
+  readonly effectiveKStatus: EffectiveKStatus;
   readonly rulerAmplitudePct: number;
   readonly amplitudeClass: 'WIDE' | 'NARROW';
   readonly floorLabel: string;
@@ -518,6 +524,13 @@ export function parseStockCatalog(value: unknown): readonly StockCatalogItem[] {
   }
   return rows;
 }
+function optionalNonNegativeDecimal(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const n = Number(value);
+  if (!/^\d+(\.\d+)?$/.test(value) || !Number.isFinite(n) || n < 0)
+    return undefined;
+  return value;
+}
 function parseHistoryBars(
   value: unknown,
   expectedAsOf: string,
@@ -527,13 +540,17 @@ function parseHistoryBars(
     throw Error('日线缺失，待核。');
   const history = value.map((raw: unknown): VideoBar => {
     const b = object(raw);
-    const bar = {
+    const amount = optionalNonNegativeDecimal(b.amount_cny);
+    const turnover = optionalNonNegativeDecimal(b.turnover_percent);
+    const bar: VideoBar = {
       date: date(b.date),
       open: decimal(b.open),
       high: decimal(b.high),
       low: decimal(b.low),
       close: decimal(b.close),
       volume_shares: decimal(b.volume_shares, true),
+      ...(amount !== undefined ? { amount_cny: amount } : {}),
+      ...(turnover !== undefined ? { turnover_percent: turnover } : {}),
     };
     if (
       Number(bar.low) > Math.min(Number(bar.open), Number(bar.close)) ||
@@ -553,6 +570,27 @@ function parseHistoryBars(
   )
     throw Error('日线日期重复、倒序或末日不一致，待核。');
   return history;
+}
+function isVerifiedEastMoneyUnadjustedUrl(rawUrl: string, code: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname !== 'push2his.eastmoney.com' ||
+      parsed.pathname !== '/api/qt/stock/kline/get'
+    )
+      return false;
+    const fqts = parsed.searchParams.getAll('fqt');
+    const klts = parsed.searchParams.getAll('klt');
+    const secids = parsed.searchParams.getAll('secid');
+    if (fqts.length !== 1 || fqts[0] !== '0') return false;
+    if (klts.length !== 1 || klts[0] !== '101') return false;
+    if (secids.length !== 1) return false;
+    const expectedPrefix = code.startsWith('6') ? '1' : '0';
+    return secids[0] === `${expectedPrefix}.${code}`;
+  } catch {
+    return false;
+  }
 }
 export function parseMarketStockFrame(
   value: unknown,
@@ -579,11 +617,14 @@ export function parseMarketStockFrame(
     provider = 'THS_UNADJUSTED';
   } else if (
     rawProvider === 'EASTMONEY' &&
-    rawUrl.includes('fqt=0') &&
-    rawUrl.includes(code)
+    isVerifiedEastMoneyUnadjustedUrl(rawUrl, code)
   ) {
     provider = 'EASTMONEY_UNADJUSTED';
-  } else if (rawProvider.startsWith('BAOSTOCK') && source.adjustflag === '3') {
+  } else if (
+    /^BAOSTOCK(?:_\d+\.\d+\.\d+)?$/.test(rawProvider) &&
+    source.adjustflag === '3' &&
+    rawUrl === 'https://www.baostock.com/helpDocsHome?file=stockKData.md'
+  ) {
     provider = 'BAOSTOCK_UNADJUSTED';
   }
   if (!provider) throw Error('不复权行情来源未核验，待核。');
@@ -1012,24 +1053,35 @@ export function reconcileVideoRefresh(
     };
   const oldBars = previous.autoHistory.history;
   const newBars = incoming.autoHistory.history;
+  const firstNewDate = newBars[0]?.date ?? '';
+  const lastOldDate = oldBars.at(-1)?.date ?? '';
+  const oldOverlap = oldBars.filter((b) => b.date >= firstNewDate);
+  const newOverlap = newBars.filter((b) => b.date <= lastOldDate);
+  const droppedLeft = oldBars.length - oldOverlap.length;
+  const addedRight = newBars.length - newOverlap.length;
+  const sameSeries =
+    oldOverlap.length > 0 &&
+    oldOverlap.length === newOverlap.length &&
+    oldOverlap.every((a, i) => {
+      const b = newOverlap[i];
+      return (
+        b !== undefined &&
+        a.date === b.date &&
+        (['open', 'high', 'low', 'close', 'volume_shares'] as const).every(
+          (field) => Number(a[field]) === Number(b[field]),
+        )
+      );
+    });
   if (
     incoming.asOf < previous.asOf ||
     newBars.length < oldBars.length ||
-    oldBars.some((a, i) => {
-      const b = newBars[i];
-      return (
-        !b ||
-        a.date !== b.date ||
-        (['open', 'high', 'low', 'close'] as const).some(
-          (field) => Number(a[field]) !== Number(b[field]),
-        )
-      );
-    })
+    droppedLeft > addedRight ||
+    !sameSeries
   )
     return {
       kind: 'error',
       previous,
-      message: '自动历史倒退、缺日或 OHLC 修订，待核。请重试。',
+      message: '自动历史倒退、异常截断、缺日或 OHLC/成交量修订，待核。请重试。',
     };
   return { kind: 'ready', stock: incoming };
 }
@@ -1136,21 +1188,48 @@ function coordinate(ruler: SpaceRuler, price: number): number {
   return coordinateAt(ruler, price);
 }
 const EPS = 1e-10;
-export function isBarEffectiveK(
+export function classifyBarEffectiveK(
   bar: Pick<VideoBar, 'high' | 'low'>,
   ruler: SpaceRuler,
   bandPercent = 0.5,
-): boolean {
+): EffectiveKStatus {
   const high = Number(bar.high);
   const low = Number(bar.low);
   if (
     !(high > 0 && low > 0 && high >= low && ruler.H > ruler.L && ruler.L > 0)
   )
-    return false;
-  const band = bandPercent / 100;
+    return 'FLOATING';
+  const uHigh = coordinate(ruler, high);
+  const uLow = coordinate(ruler, low);
+  const firstHalf = Math.ceil(uHigh * 2 - EPS);
+  const lastHalf = Math.floor(uLow * 2 + EPS);
+  if (firstHalf <= lastHalf) {
+    // Check whether the bar strictly crosses a half-grid line vs merely touching at an endpoint
+    const strictlyCrosses =
+      Math.ceil(uHigh * 2 + EPS) <= Math.floor(uLow * 2 - EPS) && high > low;
+    return strictlyCrosses ? 'CROSS' : 'TOUCH';
+  }
+  const band = Math.max(0, bandPercent) / 100;
+  const touchBand = Math.min(0.0015, band);
+  if (
+    touchBand > 0 &&
+    Math.ceil(coordinate(ruler, high / (1 - touchBand)) * 2 - EPS) <=
+      Math.floor(coordinate(ruler, low / (1 + touchBand)) * 2 + EPS)
+  )
+    return 'TOUCH';
+  if (band <= 0) return 'FLOATING';
   const uMin = coordinate(ruler, high / (1 - band));
   const uMax = coordinate(ruler, low / (1 + band));
-  return Math.ceil(uMin * 2 - EPS) <= Math.floor(uMax * 2 + EPS);
+  return Math.ceil(uMin * 2 - EPS) <= Math.floor(uMax * 2 + EPS)
+    ? 'NEAR'
+    : 'FLOATING';
+}
+export function isBarEffectiveK(
+  bar: Pick<VideoBar, 'high' | 'low'>,
+  ruler: SpaceRuler,
+  bandPercent = 0.5,
+): boolean {
+  return classifyBarEffectiveK(bar, ruler, bandPercent) !== 'FLOATING';
 }
 export function computeVolumeMetrics(
   history: readonly VideoBar[],
@@ -1160,7 +1239,7 @@ export function computeVolumeMetrics(
   if (index < 0)
     return {
       date: selectedDate,
-      volume: 0,
+      volume: null,
       prevVolume: null,
       ratio1d: null,
       ma5Volume: null,
@@ -1170,30 +1249,49 @@ export function computeVolumeMetrics(
       gentleExpand: false,
     };
   const volume = Number(history[index].volume_shares);
-  const prevVolume = index > 0 ? Number(history[index - 1].volume_shares) : null;
+  const rawPrev = index > 0 ? Number(history[index - 1].volume_shares) : null;
+  const prevVolume =
+    rawPrev !== null && Number.isFinite(rawPrev) ? rawPrev : null;
+  const validToday = Number.isFinite(volume) && volume > 0;
   const ratio1d =
-    prevVolume !== null && prevVolume > 0 && Number.isFinite(volume)
+    validToday && prevVolume !== null && prevVolume > 0
       ? volume / prevVolume
       : null;
   let ma5Volume: number | null = null;
   if (index >= 5) {
     let sum = 0;
-    for (let i = index - 5; i < index; i++) sum += Number(history[i].volume_shares);
-    ma5Volume = sum / 5;
+    let valid5 = true;
+    for (let i = index - 5; i < index; i++) {
+      const v = Number(history[i].volume_shares);
+      if (!(Number.isFinite(v) && v > 0)) {
+        valid5 = false;
+        break;
+      }
+      sum += v;
+    }
+    if (valid5) ma5Volume = sum / 5;
   }
   const ratioMa5 =
-    ma5Volume !== null && ma5Volume > 0 && Number.isFinite(volume)
+    validToday && ma5Volume !== null && Number.isFinite(ma5Volume) && ma5Volume > 0
       ? volume / ma5Volume
       : null;
   let ratio5d5d: number | null = null;
+  let all10Positive = false;
   if (index >= 9) {
     let recent5 = 0;
     let prior5 = 0;
-    for (let i = index - 4; i <= index; i++)
-      recent5 += Number(history[i].volume_shares);
-    for (let i = index - 9; i <= index - 5; i++)
-      prior5 += Number(history[i].volume_shares);
-    if (prior5 > 0) ratio5d5d = recent5 / prior5;
+    all10Positive = true;
+    for (let i = index - 4; i <= index; i++) {
+      const v = Number(history[i].volume_shares);
+      if (!(Number.isFinite(v) && v > 0)) all10Positive = false;
+      recent5 += v;
+    }
+    for (let i = index - 9; i <= index - 5; i++) {
+      const v = Number(history[i].volume_shares);
+      if (!(Number.isFinite(v) && v > 0)) all10Positive = false;
+      prior5 += v;
+    }
+    if (all10Positive && prior5 > 0) ratio5d5d = recent5 / prior5;
   }
   let signal: VolumeSignal = 'UNKNOWN';
   if (ratio1d !== null) {
@@ -1204,15 +1302,21 @@ export function computeVolumeMetrics(
     else signal = 'NORMAL';
   }
   let maxRecent3Ratio = 0;
-  for (let i = Math.max(1, index - 2); i <= index; i++) {
-    const pv = Number(history[i - 1].volume_shares);
-    if (pv > 0)
-      maxRecent3Ratio = Math.max(
-        maxRecent3Ratio,
-        Number(history[i].volume_shares) / pv,
-      );
+  let recent3PairsValid = index >= 3;
+  if (recent3PairsValid) {
+    for (let i = index - 2; i <= index; i++) {
+      const cv = Number(history[i].volume_shares);
+      const pv = Number(history[i - 1].volume_shares);
+      if (!(Number.isFinite(cv) && Number.isFinite(pv) && cv > 0 && pv > 0)) {
+        recent3PairsValid = false;
+        break;
+      }
+      maxRecent3Ratio = Math.max(maxRecent3Ratio, cv / pv);
+    }
   }
   const gentleExpand =
+    all10Positive &&
+    recent3PairsValid &&
     ratio5d5d !== null &&
     ratio5d5d >= 1.25 &&
     ratio1d !== null &&
@@ -1220,7 +1324,7 @@ export function computeVolumeMetrics(
     maxRecent3Ratio < 3;
   return {
     date: selectedDate,
-    volume,
+    volume: Number.isFinite(volume) ? volume : null,
     prevVolume,
     ratio1d,
     ma5Volume,
@@ -1233,51 +1337,80 @@ export function computeVolumeMetrics(
 export function analyzeDayStructure(
   observation: Extract<VideoObservation, { kind: 'ready' }>,
 ): DayStructureReadout {
-  const isEffectiveK = isBarEffectiveK(observation.bar, observation.ruler);
+  const effectiveKStatus = classifyBarEffectiveK(
+    observation.bar,
+    observation.ruler,
+  );
+  const isEffectiveK = effectiveKStatus !== 'FLOATING';
   const rulerAmplitudePct = (observation.ruler.H / observation.ruler.L - 1) * 100;
   const amplitudeClass = rulerAmplitudePct >= 10 ? 'WIDE' : 'NARROW';
   const upperK = observation.location.upper.k;
   const floorLabel =
     observation.source.kind === 'HALF'
       ? `半格 S(${upperK})–S(${observation.location.lower.k})`
-      : upperK <= -3
-        ? `3楼顶上方（B(${upperK})）`
-        : upperK === -2
-          ? '2–3楼区间（上延展）'
-          : upperK === -1
-            ? '1–2楼区间（突破箱顶）'
-            : upperK === 0
-              ? '基准箱体（0–1层）'
-              : `下行第 ${upperK} 格`;
+      : upperK <= -4
+        ? `3楼顶上方（B(${upperK + 1})–B(${upperK})）`
+        : upperK === -3
+          ? '3楼区间（2楼顶→3楼顶）'
+          : upperK === -2
+            ? '2楼区间（1楼顶→2楼顶）'
+            : upperK === -1
+              ? '1楼区间（箱顶→1楼顶）'
+              : upperK === 0
+                ? '基准箱体（0–1层）'
+                : `下行第 ${upperK} 格`;
   const ref = observation.reference;
-  let openConfirmLabel = '精确落线（待T+1开盘确认）';
+  const open = Number(observation.bar.open);
+  const close = Number(observation.bar.close);
+  const high = Number(observation.bar.high);
+  const low = Number(observation.bar.low);
+  let openConfirmLabel = '精确落线（待次日开盘确认）';
   if (ref.open.side === 'ABOVE' && ref.close.side === 'ABOVE') {
-    openConfirmLabel =
-      observation.previous &&
-      Number(observation.bar.open) < Number(observation.previous.close)
-        ? '低开线上·站稳收高（回踩确认）'
-        : '线上开·线上收（站稳确认）';
+    const lowOpenVsPrev =
+      observation.previous && open < Number(observation.previous.close);
+    openConfirmLabel = lowOpenVsPrev
+      ? close > open
+        ? '低开线上·收阳站稳（回踩有效）'
+        : close === open
+          ? '低开线上·平盘十字稳在线上'
+          : '低开线上·收阴仍稳在线上'
+      : '线上开·线上收（站稳确认）';
   } else if (ref.open.side === 'ABOVE' && ref.close.side === 'BELOW') {
     openConfirmLabel = '线上开·线下收（防冲高回落）';
   } else if (ref.open.side === 'BELOW' && ref.close.side === 'ABOVE') {
-    openConfirmLabel = '线下开·反拉线上（等T+1线上开）';
+    openConfirmLabel = '线下开·反拉线上（等次日线上开）';
   } else if (ref.open.side === 'BELOW' && ref.close.side === 'BELOW') {
     openConfirmLabel = '线下开·线下收（弱势未稳）';
   }
-  let pokeStatus = isEffectiveK ? '有效K（触线/跨线）' : '悬浮区（无效K·不盲补）';
-  if (ref.close.side === 'BELOW' && Number(observation.bar.high) > ref.price * 1.002)
+  let pokeStatus =
+    effectiveKStatus === 'CROSS'
+      ? '跨线有效K'
+      : effectiveKStatus === 'TOUCH'
+        ? '触线有效K'
+        : effectiveKStatus === 'NEAR'
+          ? '贴线观察（±0.5%带内）'
+          : '悬浮区（无效K·不盲补）';
+  if (ref.open.side === 'ABOVE' && ref.close.side === 'BELOW')
+    pokeStatus = '阴线穿线下落（失守参考线）';
+  else if (
+    ref.close.side === 'BELOW' &&
+    high > ref.price * 1.002 &&
+    Math.max(open, close) <= ref.price
+  )
     pokeStatus = '上影刺线回落（防诱多）';
   else if (
     ref.close.side === 'ABOVE' &&
-    Number(observation.bar.low) < ref.price * 0.998
+    low < ref.price * 0.998 &&
+    Math.min(open, close) >= ref.price
   )
     pokeStatus = '下影探线收回（回踩测试）';
   else if (ref.close.side === 'ABOVE' && ref.close.inBand)
-    pokeStatus = '刚冒尖贴线（等T+1线上开确认）';
+    pokeStatus = '刚冒尖贴线（等次日线上开确认）';
   else if (ref.close.side === 'BELOW' && ref.close.inBand)
     pokeStatus = '压在下方贴线（正触线未冒尖）';
   return {
     isEffectiveK,
+    effectiveKStatus,
     rulerAmplitudePct,
     amplitudeClass,
     floorLabel,
@@ -1564,22 +1697,36 @@ export function observeVideoLayers(
         readonly retiredAt: string;
         readonly rootId: string;
         readonly previousMainId: string;
+        readonly aboveRootHigh: boolean;
       }
     | undefined;
   if ('kind' in layer && selected?.kind === 'pending' && history) {
     const lastRetired = selected.events.findLast((e) => e.kind === 'RETIRED');
-    const lastKept = selected.kept.at(-1);
-    const dayBar = history.find((b) => b.date === date);
-    if (lastRetired && lastKept && dayBar) {
+    const dayIndex = history.findIndex((b) => b.date === date);
+    const prevBar = dayIndex > 0 ? history[dayIndex - 1] : null;
+    if (
+      lastRetired &&
+      prevBar &&
+      lastRetired.knownAtClose < date &&
+      lastRetired.date <= date
+    ) {
       const retiredRoot = versions.find((v) => v.id === lastRetired.rootId);
-      const floorL = Number(retiredRoot?.L.price ?? lastKept.ruler.L.price);
-      if (Number(dayBar.close) > floorL) {
-        effectiveId = lastKept.ruler.id;
-        risingExtendedInfo = {
-          retiredAt: lastRetired.knownAtClose,
-          rootId: lastRetired.rootId,
-          previousMainId: lastKept.ruler.id,
-        };
+      const targetKept = selected.kept.find(
+        (k) => k.ruler.id === lastRetired.mainId,
+      );
+      if (targetKept) {
+        const floorL = Number(retiredRoot?.L.price ?? targetKept.ruler.L.price);
+        const rootH = Number(retiredRoot?.H.price ?? targetKept.ruler.H.price);
+        // Strictly causal: decided exclusively from T-1 completed close and exact RETIRED.mainId.
+        if (floorL > 0 && Number(prevBar.close) > floorL) {
+          effectiveId = targetKept.ruler.id;
+          risingExtendedInfo = {
+            retiredAt: lastRetired.knownAtClose,
+            rootId: lastRetired.rootId,
+            previousMainId: targetKept.ruler.id,
+            aboveRootHigh: rootH > 0 && Number(prevBar.close) > rootH,
+          };
+        }
       }
     }
   }
