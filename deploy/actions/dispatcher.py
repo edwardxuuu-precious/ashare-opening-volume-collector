@@ -100,6 +100,14 @@ def catchup_blocked(record, target):
             not made_progress(record, backlog(target)))
 
 
+def status_targets(status):
+    targets = dict(status.get("targets") or {})
+    current_day = status.get("targetDate") or status.get("latestDate")
+    if current_day:
+        targets.setdefault(current_day, status)
+    return targets
+
+
 def choose_work(status, phase, now, attempts=None):
     """Return one bounded target, or the reason why a dispatch is not due."""
     if phase not in ("opening", "close", "catchup", "watchdog"):
@@ -119,10 +127,7 @@ def choose_work(status, phase, now, attempts=None):
         return None, "calendar_expired"
     if any(not isinstance(day, str) or datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day for day in dates):
         raise ValueError("Invalid trading calendar")
-    targets = dict(status.get("targets") or {})
-    current_day = status.get("targetDate") or status.get("latestDate")
-    if current_day:
-        targets.setdefault(current_day, status)
+    targets = status_targets(status)
     is_trading = today in dates
     if phase in ("opening", "close") and not is_trading:
         return None, "non_trading_day"
@@ -257,7 +262,7 @@ def read_document(s3, bucket, key, optional=False):
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
     except Exception as exc:
-        if optional and getattr(exc, "response", {}).get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+        if optional and (getattr(exc, "response", None) or {}).get("Error", {}).get("Code") in ("NoSuchKey", "404"):
             return {}, None
         raise
     with response["Body"] as stream:
@@ -409,7 +414,7 @@ def dispatch_once(event, s3, bucket, github_factory, now):
         return {"dispatched": False, "reason": "github_run_active"}
     progressed = False
     if work["phase"] == "catchup":
-        target = (status.get("targets") or {}).get(work["target_date"], {})
+        target = status_targets(status).get(work["target_date"], {})
         current = backlog(target)
         progressed = made_progress(record, current)
         if progressed:
@@ -472,7 +477,7 @@ def dispatch_chips_once(event, s3, bucket, github_factory, now):
     # uncertain primaries and incomplete collection.
     day = work["as_of"]
     primary = attempts.get("chips:" + day + ":primary", {})
-    target = (status.get("targets") or {}).get(day, {})
+    target = status_targets(status).get(day, {})
     github = None
     if (work["auto_slot"] != "primary" and target_complete(target, day)
             and primary.get("state") == "submitted" and primary.get("as_of") == day

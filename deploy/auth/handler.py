@@ -468,8 +468,10 @@ def handle_request(event, context, issued_cookies):
                 return data_response(value, headers.get('accept-encoding', ''))
             except ValueError as exc:
                 return response(422, {'error': '该日期筹码暂无法核实，请选择其他日期。', 'reason': str(exc)[:180]})
+            except (OSError, EOFError, zlib.error, KeyError, AttributeError, TypeError):
+                return response(503, {'error': '服务暂时不可用，请稍后重试'})
             except ClientError as exc:
-                if exc.response['Error']['Code'] == 'NoSuchKey':
+                if exc.response['Error']['Code'] in ('NoSuchKey', '404'):
                     return response(404, {'error': '该股票历史行情尚未发布'})
                 raise
         if method == 'GET' and is_chip_data_path(path):
@@ -483,9 +485,11 @@ def handle_request(event, context, issued_cookies):
                     raw = gzip.decompress(raw)
                 return data_response(json.loads(raw), headers.get('accept-encoding', ''))
             except ClientError as exc:
-                if exc.response['Error']['Code'] == 'NoSuchKey':
+                if exc.response['Error']['Code'] in ('NoSuchKey', '404'):
                     return response(404, {'error': '筹码数据尚未发布'})
                 raise
+            except (ValueError, OSError, EOFError, zlib.error):
+                return response(503, {'error': '服务暂时不可用，请稍后重试'})
         if method == 'GET' and re.fullmatch(r'/data/(manifest|stocks|collection-status|\d{4}-\d{2}-\d{2})\.json', path):
             try:
                 if re.fullmatch(r'/data/\d{4}-\d{2}-\d{2}\.json', path):

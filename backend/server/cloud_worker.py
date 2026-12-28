@@ -279,7 +279,7 @@ class Publisher:
         # update only telemetry, even though its exact member bytes changed.
         recovery = refresh_checkpoint_digest(self.out, members) if refresh else None
         if receipt and (receipt.get('semantic') == digest or
-                        (refresh and receipt.get('refreshDigest') == recovery)):
+                        (recovery is not None and receipt.get('refreshDigest') == recovery)):
             self.metrics['skippedObjects'] += 1
             return False
         with archive.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as zipped:

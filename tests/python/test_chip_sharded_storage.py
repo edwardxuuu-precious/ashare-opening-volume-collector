@@ -3,6 +3,7 @@ import base64
 from copy import deepcopy
 import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -16,7 +17,7 @@ from backend.chips import runner
 from backend.chips.calendar import last_ten
 from backend.chips.current_quote import daily_line, overlay
 from backend.chips.handoff import local_frames
-from backend.chips.history import load_archive, load_history, replay, archive_bytes
+from backend.chips.history import ImmutableHistoryStore, load_archive, load_history, replay, archive_bytes
 from backend.chips.model_shards import ModelShard, shard_id, shard_key
 from backend.chips.raw_cache import appended_archive, bind_cache, restore_cache
 from test_chip_archive_locator import ArchiveStore, CODE, STOCK, FIRST, SECOND, THIRD, NoSource
@@ -42,6 +43,47 @@ def day_quote(day):
 
 
 class StorageContracts(unittest.TestCase):
+    def test_backdated_run_cannot_roll_back_published_manifest_or_adopt_stale_bootstrap(self):
+        store = ArchiveStore()
+        key = 'data/chips/daily/manifest.json'
+        current = dict(dataset_id=FIRST, as_of='2026-10-19')
+        store.put(key, current)
+        store.put('collector/chips/state.json', current)
+        with patch.object(runner, 'Source', FakeSource):
+            with self.assertRaisesRegex(ValueError, 'WOULD_REPLACE_NEWER_BATCH'):
+                runner.run(store, as_of='2026-10-16')
+            store.put('collector/chips/state.json', dict(dataset_id=SECOND, active_slot=SECOND,
+                      execution_identity=runner.implementation_identity(), source_version=FakeSource.VERSION,
+                      as_of='2026-10-16', rows={}, stocks=[STOCK]))
+            with self.assertRaisesRegex(ValueError, 'WOULD_REPLACE_NEWER_BATCH'):
+                runner.run(store, as_of='2026-10-20')
+        self.assertEqual(store.data[key], current)
+        self.assertEqual(store.writes.count(key), 1)
+
+    def test_raw_put_errors_never_seal_missing_and_lost_ack_resumes_same_dataset(self):
+        from botocore.exceptions import ReadTimeoutError
+        for code in ('SlowDown', 'AccessDenied', 'timeout'):
+            store = ArchiveStore()
+            original = store.put
+            FakeSource.calls = 0
+            def fail(key, value, **kwargs):
+                if key.startswith('collector/chips/raw/'):
+                    if code == 'timeout':
+                        original(key, value, **kwargs)
+                        raise ReadTimeoutError(endpoint_url='https://fictional.invalid')
+                    raise ClientError({'Error': {'Code': code}}, 'PutObject')
+                return original(key, value, **kwargs)
+            with self.subTest(code=code), patch.object(runner, 'Source', FakeSource):
+                with patch.object(store, 'put', side_effect=fail), self.assertRaises((ClientError, ReadTimeoutError)):
+                    runner.run(store, as_of=DAYS[-1], max_minutes=3, workers=1)
+                self.assertNotIn('data/chips/daily/manifest.json', store.data)
+                dataset = store.data['collector/chips/state.json']['dataset_id']
+                result = runner.run(store, as_of=DAYS[-1], max_minutes=3, workers=1)
+                self.assertEqual(result['model_ready'], 1)
+                self.assertEqual(store.data['data/chips/daily/manifest.json']['dataset_id'], dataset)
+                self.assertEqual(FakeSource.calls, 1 if code == 'timeout' else 2)
+
+
     def test_one_shard_get_and_conditional_write_for_concurrent_stocks_and_bound_handoff(self):
         codes = [f'{i:06d}' for i in range(1, 1000) if shard_id(f'{i:06d}') == shard_id(CODE)][:8]
         self.assertEqual(len(codes), 8)
@@ -236,6 +278,53 @@ class HashBoundAppends(unittest.TestCase):
             store.reads.clear()
             self.append(store, '2026-10-20', THIRD)
             self.assertNotIn(f'collector/chips/model/{CODE}.json', store.reads)
+
+    def test_warm_delta_base_failure_falls_back_only_to_matching_archive(self):
+        from botocore.exceptions import ReadTimeoutError
+        store, _, _ = self.seed()
+        frame = self.append(store, '2026-10-19', SECOND)
+        raw, key = load_archive(store, 'INVENTED', frame)
+        base = frame['source']['archive_base_raw_key']
+        alternate = f'collector/chips/raw/{SECOND}/{CODE}.json'
+        full = {'receipt': {'sha256': sha(raw)}, 'raw_base64': base64.b64encode(raw).decode()}
+        get = store.get_object
+        for error in ('AccessDenied', '403', 'NoSuchKey', '404', 'InternalError', 'timeout'):
+            def failing_get(*, Bucket, Key):
+                if Key == base:
+                    if error == 'timeout':
+                        raise ReadTimeoutError(endpoint_url='https://fictional.invalid')
+                    raise ClientError({'Error': {'Code': error}}, 'GetObject')
+                return get(Bucket=Bucket, Key=Key)
+            with self.subTest(error=error), patch.object(store, 'get_object', side_effect=failing_get):
+                cache = ImmutableHistoryStore(store)
+                store.put(alternate, full)
+                if error in ('InternalError', 'timeout'):
+                    with self.assertRaises(ReadTimeoutError if error == 'timeout' else ClientError):
+                        load_archive(cache, 'INVENTED', frame)
+                else:
+                    self.assertEqual(load_archive(cache, 'INVENTED', frame), (raw, alternate))
+                    del store.data[alternate]
+                    with self.assertRaises(ClientError if error in ('403', 'AccessDenied') else ValueError):
+                        load_archive(ImmutableHistoryStore(store), 'INVENTED', frame)
+        store.data[key]['receipt'] = None
+        with self.assertRaisesRegex(ValueError, 'ARCHIVE_INVALID'):
+            load_archive(ImmutableHistoryStore(store), 'INVENTED', frame)
+
+    def test_damaged_base_or_short_response_cannot_poison_warm_reads(self):
+        store, _, _ = self.seed()
+        frame = self.append(store, '2026-10-19', SECOND)
+        base = frame['source']['archive_base_raw_key']
+        saved = deepcopy(store.data[base])
+        store.data[base]['receipt'] = None
+        with self.assertRaisesRegex(ValueError, 'HASH_MISMATCH'):
+            load_archive(ImmutableHistoryStore(store), 'INVENTED', frame)
+        store.data[base] = saved
+        cache = ImmutableHistoryStore(store)
+        with patch.object(store, 'get_object', return_value=dict(Body=io.BytesIO(b'{}'), ContentLength=20)):
+            with self.assertRaisesRegex(OSError, 'INCOMPLETE_READ'):
+                cache.get_object(Bucket='INVENTED', Key=base)
+        self.assertEqual(cache.size, 0)
+        self.assertEqual(load_archive(cache, 'INVENTED', frame), load_archive(store, 'INVENTED', frame))
 
     def test_invalid_base_and_delta_hashes_and_wrong_stock_are_rejected(self):
         store, _, _ = self.seed()

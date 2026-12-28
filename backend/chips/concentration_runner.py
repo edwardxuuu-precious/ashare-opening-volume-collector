@@ -65,7 +65,7 @@ class Storage:
         try:
             response = self.s3.get_object(Bucket=self.bucket, Key=key)
         except Exception as exc:
-            if getattr(exc, 'response', {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'):
+            if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'):
                 return None
             raise
         try:
@@ -91,7 +91,7 @@ class Storage:
                 ContentType='application/json; charset=utf-8', ContentEncoding='gzip',
                 CacheControl='no-store', IfNoneMatch='*')
         except Exception as exc:
-            if getattr(exc, 'response', {}).get('Error', {}).get('Code') not in ('PreconditionFailed', '412', 'ConditionalRequestConflict', '409'):
+            if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') not in ('PreconditionFailed', '412', 'ConditionalRequestConflict', '409'):
                 raise
             if self.get(key) != value:
                 raise ValueError('CONCENTRATION_IMMUTABLE_OBJECT_CONFLICT') from exc

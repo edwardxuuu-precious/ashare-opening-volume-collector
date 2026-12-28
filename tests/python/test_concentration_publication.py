@@ -87,6 +87,17 @@ class CompletePublication(unittest.TestCase):
             publication.catchup_due(source, dict(pointer, payload_key='wrong'))
         self.assertEqual(store.publication_writes, 0)
 
+    def test_metadata_and_immutable_writes_preserve_timeout_with_null_sdk_response(self):
+        from botocore.exceptions import ReadTimeoutError
+        from unittest.mock import Mock
+        store = publication.PublicationStorage.__new__(publication.PublicationStorage)
+        store.bucket, store.deadline, store.s3 = 'offline', None, Mock()
+        store.s3.get_object.side_effect = store.s3.put_object.side_effect = ReadTimeoutError(endpoint_url='offline')
+        for operation in (store.get_publication, lambda: store.get(runner.MANIFEST),
+                          lambda: store.create('fixture', {})):
+            with self.assertRaises(ReadTimeoutError):
+                operation()
+
     def test_storage_uses_etag_conditions_and_reads_the_committed_pointer(self):
         value = {'schema': 'INVENTED'}
         class S3:
@@ -120,6 +131,34 @@ class CompletePublication(unittest.TestCase):
         self.assertEqual(pointer['payload_sha256'], runner.digest(store.objects[pointer['payload_key']]))
         publication.run_and_publish(store, workers=1, publish=True, progress=lambda _: None)
         self.assertEqual(store.publication_writes, 1)
+
+    def test_pre_shard_final_can_repair_pointer_only_with_a_verified_legacy_fingerprint(self):
+        store = PublicationStore()
+        previous = {**runner.source_closure(),
+                    'history.py': 'b89a656eb411e8ed93a573db4425d28537a48209d2041071b21e2e2d081b8954',
+                    'concentration_runner.py': 'dd8a91b161b6ceb2f7639e8ccd5be0a249528d0d940a33b5e173d7f94feceb68',
+                    'concentration_two_runner.py': '760b50075e26651eaf5c1024521f6c467b31ff1ed06ef76e76705575712d7d03'}
+        with patch.object(runner, 'source_closure', return_value=previous):
+            sealed = complete(store)
+        original = store.get(sealed['final_key'])
+        with patch.object(engine.EndpointSource, 'point', side_effect=AssertionError('No endpoint replay')):
+            result = publication.run_and_publish(store, workers=1, publish=True)
+        self.assertEqual(result['outcome'], 'ALREADY_PRESENT')
+        self.assertEqual(store.get(sealed['final_key']), original)
+        self.assertEqual(result['input_fingerprint'], sealed['input_fingerprint'])
+        self.assertEqual(store.get(publication.PUBLICATION)['input_fingerprint'], sealed['input_fingerprint'])
+        store.objects[sealed['final_key']]['input_fingerprint'] = 'f' * 64
+        with self.assertRaisesRegex(ValueError, 'CONFLICT'):
+            publication.run_and_publish(store, workers=1, publish=True)
+        with self.assertRaises(ValueError):
+            publication.publish_complete(store, store.get(runner.MANIFEST), expected_input_fingerprint='f'*64)
+        self.assertEqual(store.publication_writes, 1)
+        store = PublicationStore()
+        store.objects[runner.MANIFEST]['frame_index_sha256'] = '1'*64
+        with patch.object(runner, 'source_closure', return_value=previous):
+            complete(store)
+        with self.assertRaisesRegex(ValueError, 'CONFLICT'):
+            publication.run_and_publish(store, workers=1, publish=True)
 
     def test_incomplete_new_scan_leaves_the_complete_previous_result(self):
         store = PublicationStore()

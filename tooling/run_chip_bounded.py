@@ -65,7 +65,7 @@ class Metadata:
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=key)
         except Exception as exc:
-            if getattr(exc, 'response', {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'):
+            if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'):
                 return None, None
             raise
         with response['Body'] as body:

@@ -95,11 +95,22 @@ def refresh_checkpoint_digest(out, members):
     parts = dict(members)
     # The runner restores workerState from the SHA-bound Actions state. Only
     # dates are used from the refresh report for an unbound fallback restore.
-    report = json.loads((out / 'run-status.json').read_bytes())
-    parts['run-status.json'] = digest_bytes(canonical(report['dates']))
-    cache = json.loads((out / 'refresh-state.json').read_bytes())
-    cache.pop('updatedAt', None)
-    for target in cache['targets'].values():
-        target.get('summary', {}).pop('lastAttemptedAt', None)
-    parts['refresh-state.json'] = digest_bytes(canonical(cache))
-    return digest_bytes(canonical(parts))
+    if not {'run-status.json', 'refresh-state.json'} <= parts.keys():
+        return None
+    try:
+        report = json.loads((out / 'run-status.json').read_bytes())
+        cache = json.loads((out / 'refresh-state.json').read_bytes())
+        if (not isinstance(report, dict) or not isinstance(report.get('dates'), list)
+                or not isinstance(cache, dict) or not isinstance(cache.get('targets'), dict)):
+            return None
+        cache.pop('updatedAt', None)
+        for target in cache['targets'].values():
+            if not isinstance(target, dict) or not isinstance(target.get('summary', {}), dict):
+                return None
+            target.get('summary', {}).pop('lastAttemptedAt', None)
+        parts['run-status.json'] = digest_bytes(canonical(report['dates']))
+        parts['refresh-state.json'] = digest_bytes(canonical(cache))
+        return digest_bytes(canonical(parts))
+    except (OSError, ValueError):
+        # Optional telemetry is unusable. Still archive and verify exact members.
+        return None

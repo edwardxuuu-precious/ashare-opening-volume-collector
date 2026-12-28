@@ -192,6 +192,26 @@ class RefreshWorkerTests(unittest.TestCase):
         self.assertIsNone(worker.refresh.select_target('catchup', None, [day], cache, {}, self.clock.now()))
         self.assertEqual(worker.refresh.select_target('catchup', day, [day], cache, {}, self.clock.now()), day)
 
+    def test_only_unreviewed_historical_bj_explanation_is_held_in_mixed_markets(self):
+        day = '2026-12-07'
+        codes = ('920023', '600519', '000001')
+        items = [dict(code=code) for code in codes]
+        rows = {code: row(code, status='suspended', first15Volume=None, dailyVolume=0, ratio=None,
+                          pctChange=None, amplitude=None, **missing_prices('not_traded'),
+                          noTradeEvidence=dict(kind='explicit_zero_daily_volume', provider='sina', date=day,
+                                               symbol=market+code, volume=0))
+                for code, market in zip(codes, ('bj', 'sh', 'sz'))}
+        for phase, today, reviewed, blocked in (('catchup', '2026-12-28', None, ['920023']),
+                                                ('close', day, None, []), ('opening', '2026-12-28', None, []),
+                                                ('catchup', '2026-12-28', {'reviewed': True}, [])):
+            with self.subTest(phase=phase, today=today, reviewed=reviewed), \
+                    patch.object(worker, 'now', return_value=datetime.fromisoformat(today+'T16:00:00+08:00')), \
+                    patch.object(worker, 'reviewed_no_trade_evidence', return_value=reviewed):
+                result = worker.metrics(items, rows, dict(date=day, attempts={}), phase)
+                self.assertEqual(result['sourceBlockedCodes'], blocked)
+                self.assertEqual(result['pendingCount'], 3)
+                self.assertEqual(result['automaticActionableCount'], 3-len(blocked))
+
     def test_summary_separates_core_completion_from_ohlc_completion(self):
         item = {'code': CODES[0]}
         core = row(CODES[0])

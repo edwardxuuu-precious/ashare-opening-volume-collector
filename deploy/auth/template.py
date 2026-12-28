@@ -134,5 +134,5 @@ template = {'AWSTemplateFormatVersion': '2010-09-09', 'Description': 'Private St
 if __name__ == '__main__':
     template = add_access_logs(template)
     destination = Path(__file__).with_name('template.json')
-    destination.write_text(json.dumps(template, ensure_ascii=False, indent=2))
+    destination.write_text(json.dumps(template, ensure_ascii=False, separators=(',', ':')))
     print(destination)

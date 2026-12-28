@@ -137,6 +137,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
           draft="$RUNNER_TEMP/concentration-two-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
           set +e
           timeout --signal=TERM --kill-after=10s 1190s python -m backend.chips.concentration_publication --bucket "$STOCK_BUCKET" --local-chips-dir "$STOCK_LOCAL_CHIPS_DIR" --max-minutes 20 --workers 4 --out "$draft" --publish
@@ -200,6 +201,18 @@ jobs:
       - name: Bounded source health check
         if: inputs.mode == 'probe'
         run: python -m backend.chips.probe
+      - name: Remove this attempt's private frames and concentration draft
+        id: cleanup
+        if: always()
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_TEMP" = /* && "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          suffix="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          draft="$RUNNER_TEMP/concentration-two-$suffix.json"
+          rm -f -- "$draft" "$draft.tmp"
+          rm -rf -- "$RUNNER_TEMP/chips-$suffix"
 
   golden:
     needs: chips

@@ -71,7 +71,8 @@ def previous_publication(store, current, requested):
     if previous_id is None:
         return None
     previous, _, _ = store.get(PREFIX + previous_id + '/manifest.json')
-    if not previous or previous.get('dataset_id') != previous_id or previous.get('as_of', requested) >= requested:
+    if (not isinstance(previous, dict) or previous.get('schema') != current['schema']
+            or previous.get('dataset_id') != previous_id or previous.get('as_of', requested) >= requested):
         raise ValueError('PREVIOUS_PROJECTION_PUBLICATION_INVALID')
     return previous
 
@@ -211,10 +212,11 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_
                         old, _, previous_sha = store.get(PREFIX + previous_id + '/' + code + '.json', source=True)
                     elif code in prior:
                         old = prior[code]
-                        if (not isinstance(old, dict) or old.get('dataset_id') != previous_id
-                                or old.get('code') != code or old.get('schema') != 'stock.golden-projection.daily.stock.v1'):
-                            raise RuntimeError('PREVIOUS_PROJECTION_DETAIL_INVALID')
                         previous_sha = digest(encoded(old))
+                    if old is not None and (not isinstance(old, dict) or old.get('dataset_id') != previous_id
+                            or old.get('as_of') != previous['as_of'] or old.get('code') != code
+                            or old.get('schema') != 'stock.golden-projection.daily.stock.v1'):
+                        raise RuntimeError('PREVIOUS_PROJECTION_DETAIL_INVALID')
                     missing_previous = old is None
                 kwargs['source_sha256'] = source_sha
                 if frame is None:
@@ -223,8 +225,8 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_
                     detail = unknown_detail(**kwargs, reason='PREVIOUS_PROJECTION_FRAME_MISSING')
                 else:
                     detail = classify_frame(frame, **kwargs, previous=old)
-            except RuntimeError:
-                raise
+            except (TimeoutError, ConnectionError) as exc:
+                raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_RETRY_WITHOUT_FREEZING_UNKNOWN') from exc
             except (ValueError, UnicodeError, OSError, EOFError) as exc:
                 detail = unknown_detail(**kwargs, reason='INPUT_INVALID:' + type(exc).__name__)
             except Exception as exc:
@@ -246,7 +248,7 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_
         members = stocks + [{'code': spec.code, 'name': spec.name} for spec in INDEX_SPECS]
         rows, input_hashes = publish_bundles(
             store, PREFIX, dataset, members, calculate, workers=workers, deadline=deadline - 75,
-            progress=report, read_failure='SOURCE_STORAGE_READ_FAILED',
+            progress=report,
             previous=read_previous if previous_id else None)
         scanned = len(rows)
         if scanned != total:

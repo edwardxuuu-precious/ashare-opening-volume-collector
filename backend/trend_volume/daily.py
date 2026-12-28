@@ -64,15 +64,20 @@ class Storage:
 
     def get(self, key, *, max_bytes=MAX_FRAME_BYTES, max_decoded_bytes=MAX_FRAME_DECODED, source=False):
         from botocore.exceptions import ClientError
-        if source:
-            with self.lock:
-                self.source_reads += 1
-        try:
-            response = self.s3.get_object(Bucket=self.bucket, Key=key)
-        except ClientError as exc:
-            if exc.response['Error']['Code'] in ('NoSuchKey', '404'):
-                return None, None, None
-            raise
+        for attempt in range(2):
+            if source:
+                with self.lock:
+                    self.source_reads += 1
+            try:
+                response = self.s3.get_object(Bucket=self.bucket, Key=key)
+                break
+            except ClientError as exc:
+                error = exc.response['Error']['Code']
+                if error in ('NoSuchKey', '404'):
+                    return None, None, None
+                if attempt or error not in ('SlowDown', 'InternalError', 'ServiceUnavailable', 'RequestTimeout'):
+                    raise
+                time.sleep(0.5)
         body = response['Body']
         try:
             raw = body.read(max_bytes + 1)
@@ -85,6 +90,8 @@ class Storage:
                     raise RuntimeError('SOURCE_TRANSFER_BUDGET_EXCEEDED')
         if len(raw) > max_bytes:
             raise ValueError('SOURCE_OBJECT_ENCODED_BOUND')
+        if len(raw) != response.get('ContentLength', len(raw)):
+            raise RuntimeError('SOURCE_STORAGE_INCOMPLETE_READ')
         if raw[:2] == b'\x1f\x8b':
             with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
                 raw = stream.read(max_decoded_bytes + 1)
@@ -272,8 +279,8 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_
                 else:
                     detail = classify_frame(value, code=code, name=name, as_of=requested, dataset_id=dataset,
                                             source_dataset_id=source_dataset, source_sha256=source_sha)
-            except RuntimeError:
-                raise
+            except (TimeoutError, ConnectionError) as exc:
+                raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_RETRY_WITHOUT_FREEZING_UNKNOWN') from exc
             except (ValueError, UnicodeError, OSError, EOFError) as exc:
                 source_sha = None
                 detail = unknown_detail(code=code, name=name, as_of=requested, dataset_id=dataset,
@@ -282,9 +289,7 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_
                 from botocore.exceptions import BotoCoreError, ClientError
                 if not isinstance(exc, (BotoCoreError, ClientError)):
                     raise
-                source_sha = None
-                detail = unknown_detail(code=code, name=name, as_of=requested, dataset_id=dataset,
-                                        source_dataset_id=source_dataset, reason='SOURCE_OBJECT_READ_FAILED')
+                raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_RETRY_WITHOUT_FREEZING_UNKNOWN') from exc
             return detail, {'code': code, 'source_key': source_key, 'source_sha256': source_sha,
                             'result_sha256': digest(encoded(detail))}
 
@@ -297,7 +302,7 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_
 
         output_rows, input_hashes = publish_bundles(
             store, PREFIX, dataset, stocks, calculate, workers=workers, deadline=deadline - 75,
-            progress=report, read_failure='SOURCE_OBJECT_READ_FAILED')
+            progress=report)
         scanned = len(output_rows)
         if scanned != total:
             status('FAILED', '本轮未在时限内完成全名单，未发布部分结果；保留上次完整批次。')

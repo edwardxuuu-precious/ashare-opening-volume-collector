@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -32,6 +33,24 @@ class Deadline(unittest.TestCase):
         self.assertEqual(budget.source_plan(now, 2, ENV)['compute_minutes'], 2)
         with self.assertRaisesRegex(ValueError, 'EXHAUSTED'):
             budget.source_plan(T0 + timedelta(minutes=276), 285, ENV)
+
+    def test_null_sdk_response_preserves_timeout_in_guard_claims_and_cleanup(self):
+        from botocore.exceptions import ReadTimeoutError
+        from unittest.mock import Mock
+        client = Mock()
+        client.get_object.side_effect = client.put_object.side_effect = ReadTimeoutError(endpoint_url='offline')
+        day = '2026-11-02'
+        slot = guard.slot_attempt(dict(as_of=day, automatic_slot='primary'), T0, 'schedule')
+        repair = dict(schema='stock.chips.followup-repair.v1', as_of=day, attempts=1, source_dataset_id='a'*16,
+                      model_missing_count=1, source_generated_at='2026-11-02T07:42:00Z',
+                      collector_progress_at='2026-11-02T07:44:00Z', claimed_at='2026-11-02T07:50:00Z')
+        for operation in (lambda: guard.read_metadata(client, 'bucket', 'key'),
+                          lambda: bounded.Metadata(client, 'bucket').get('key'),
+                          lambda: guard.claim_slot(client, 'bucket', guard.automatic_key(day, 'primary'), slot),
+                          lambda: guard.claim_repair(client, 'bucket', guard.repair_key(day), repair)):
+            with self.assertRaises(ReadTimeoutError):
+                operation()
+        self.assertEqual(client.put_object.call_count, 2)
 
     def test_guard_rechecks_after_claim_latency(self):
         started = T0 + timedelta(minutes=12)
@@ -126,6 +145,23 @@ class Workflow(unittest.TestCase):
         for step_id in ('source', 'concentration', 'golden_projection', 'trend_volume'):
             self.assertIn('--local-chips-dir "$STOCK_LOCAL_CHIPS_DIR"', self.steps[step_id]['run'])
         self.assertNotIn('upload-artifact', self.raw)
+
+    def test_cleanup_is_bounded_and_only_removes_its_own_attempt(self):
+        cleanup = self.job['steps'][-1]
+        self.assertEqual(cleanup['if'], 'always()')
+        self.assertEqual(cleanup['timeout-minutes'], '1')
+        with tempfile.TemporaryDirectory(prefix='private test ') as root:
+            temp = Path(root)
+            for attempt in (1, 2):
+                frames = temp / f'chips-42-{attempt}'
+                frames.mkdir()
+                (frames / 'private.json').touch()
+                for suffix in ('', '.tmp'):
+                    (temp / f'concentration-two-42-{attempt}.json{suffix}').touch()
+            subprocess.run(['bash', '-c', cleanup['run']], check=True,
+                           env=dict(os.environ, RUNNER_TEMP=root, GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='2'))
+            self.assertEqual(sorted(p.name for p in temp.iterdir()), [
+                'chips-42-1', 'concentration-two-42-1.json', 'concentration-two-42-1.json.tmp'])
 
     def test_setup_has_a_bound_and_source_uses_the_allocated_runtime(self):
         self.assertEqual(self.job['steps'][0]['id'], 'budget')

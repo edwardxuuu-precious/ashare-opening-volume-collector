@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from deploy.actions.infrastructure import template
@@ -169,6 +170,27 @@ class ActionsPackagingTests(unittest.TestCase):
             for name in PUBLIC_WORKFLOWS:
                 self.assertEqual((out/'.github/workflows'/name).read_bytes(),
                                  (root/'.github/workflows'/name).read_bytes())
+
+    def test_workflow_entrypoints_import_from_the_generated_package_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'bundle'
+            build(out)
+            subprocess.run([sys.executable, '-I', '-B', '-c', """
+import importlib.util, pathlib, sys
+assert importlib.util.find_spec('backend') is None
+root = pathlib.Path.cwd()
+sys.path.insert(0, str(root))
+from backend.chips import runner, concentration_publication, probe
+from backend.golden_projection import daily as projection
+from backend.trend_volume import daily as trend
+from backend.golden import update
+from tooling import chip_followup_guard, chip_workflow_budget, run_chip_bounded
+for module in (runner, trend, projection):
+    assert module.implementation_identity()['sha256']
+for name, module in tuple(sys.modules.items()):
+    if name.startswith(('backend.', 'tooling.')) and getattr(module, '__file__', None):
+        assert pathlib.Path(module.__file__).is_relative_to(root), module.__file__
+"""], cwd=out, timeout=30, check=True)
 
     def test_public_readme_documents_explicit_pause_switch(self):
         with tempfile.TemporaryDirectory() as folder:

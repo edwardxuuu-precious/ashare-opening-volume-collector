@@ -16,7 +16,7 @@ def bundle_name(code):
 
 
 def publish_bundles(store, prefix, dataset, stocks, calculate, *, workers, deadline,
-                    progress, read_failure, previous=None):
+                    progress, previous=None):
     """Retain at most one generation pair of shards plus the screen and audit rows."""
     groups = defaultdict(list)
     for stock in stocks:
@@ -49,8 +49,6 @@ def publish_bundles(store, prefix, dataset, stocks, calculate, *, workers, deadl
                     details[code] = detail
                     rows.append(detail['row'])
                     audits.append(audit)
-                if len(rows) >= 20 and all(read_failure in row['reasons'] for row in rows):
-                    raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_STOPPED')
                 if len(rows) - saved_count >= 100 or time.monotonic() - saved_at >= 30:
                     progress(len(rows))
                     saved_count, saved_at = len(rows), time.monotonic()

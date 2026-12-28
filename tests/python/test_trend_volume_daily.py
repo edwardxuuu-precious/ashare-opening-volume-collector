@@ -226,6 +226,37 @@ class DailyTrendTests(unittest.TestCase):
         value.s3 = type('FakeS3', (), {'get_object': staticmethod(response)})()
         return value
 
+    @patch.object(daily, 'latest_completed_session', return_value=AS_OF)
+    def test_read_failure_never_commits_a_permanent_unknown(self, _latest):
+        from botocore.exceptions import ClientError
+        for error in (ClientError({'Error': {'Code': 'SlowDown'}}, 'GetObject'), TimeoutError()):
+            store = FakeStore(('selected', 'watching'))
+            store.bind_screen()
+            original = store.get
+            def fail_one(key, **kwargs):
+                if key.endswith('/000002.json'):
+                    raise error
+                return original(key, **kwargs)
+            with patch.object(store, 'get', side_effect=fail_one), self.assertRaisesRegex(RuntimeError, 'SOURCE_STORAGE'):
+                daily.run(store, progress=None)
+            self.assertNotIn(daily.PREFIX+'manifest.json', store.values)
+            self.assertFalse(any(key.endswith(bundle_name('000002')) for key in store.values))
+            result = daily.run(store, progress=None)
+            self.assertEqual(result['outcome'], 'COMMITTED')
+            self.assertEqual(result['counts']['UNKNOWN'], 0)
+
+    def test_shared_reader_refuses_short_body_and_only_retries_transient_get(self):
+        from botocore.exceptions import ClientError
+        data = gzip.compress(b'{}')
+        store = self.storage_with(lambda **kw: dict(Body=io.BytesIO(data[:-2]), ContentLength=len(data), ETag='x'))
+        with self.assertRaisesRegex(RuntimeError, 'INCOMPLETE_READ'):
+            store.get('source', source=True)
+        for code, attempts in [('SlowDown', 2), ('AccessDenied', 1)]:
+            with patch.object(store.s3, 'get_object', side_effect=ClientError({'Error': {'Code': code}}, 'GetObject')) as get, \
+                    patch.object(daily.time, 'sleep'), self.assertRaises(ClientError):
+                store.get('source', source=True)
+            self.assertEqual(get.call_count, attempts)
+
     def test_storage_counts_missing_object_read_attempts(self):
         from botocore.exceptions import ClientError
         def missing(**_args):

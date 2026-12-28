@@ -11,6 +11,7 @@ from datetime import datetime,timedelta,timezone
 from decimal import Decimal
 from itertools import zip_longest
 from pathlib import Path
+from botocore.exceptions import BotoCoreError, ClientError
 from .calendar import SOURCES,last_ten,sessions
 from .eastmoney_model import MODEL,compare_snapshots,estimate_snapshots,prepare_eastmoney
 from .screen import board,prefilter,apply_price_position,apply_stability,PRICE_POSITION_RULE,PRICE_FILTER_RULE,CHIP_UNCHANGED_RULE
@@ -429,7 +430,7 @@ def put_immutable(store, key, value, conflict):
     try:
         return store.put(key, value, new=True, compressed=True)
     except Exception as exc:
-        error = getattr(exc, 'response', {}).get('Error', {}).get('Code')
+        error = (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code')
         if error not in ('PreconditionFailed', '412', 'ConditionalRequestConflict', '409') and str(exc) != 'PRECONDITION_FAILED':
             raise
         try:
@@ -543,6 +544,7 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
                     current=reference_prepared(bundle,stock['code'],days,private_key=ref_key)
                     references=merge_reference_evidence(references,[current])
                     row=prefilter(screen_stock,lines,days,state['pools'],state.get('actual_limits'),references,state.get('closing_pools'))
+            except (ClientError, BotoCoreError):raise
             except Exception as exc:
                 row['reasons'].append('HISTORICAL_REFERENCE_FETCH_ERROR:'+type(exc).__name__)
             row['reasons'].extend(rejected_archives)
@@ -571,6 +573,7 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
                     secondary=reference_prepared(bundle,stock['code'],days)
                     references=corroborate_quantity(primary_references,secondary,lines)
                     row=prefilter(screen_stock,lines,days,state['pools'],state.get('actual_limits'),references,state.get('closing_pools'))
+            except (ClientError, BotoCoreError):raise
             except Exception as exc:
                 row['reasons'].append('REFERENCE_QUANTITY_CORROBORATION_ERROR:'+type(exc).__name__)
         return row
@@ -622,10 +625,10 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
                 raise RuntimeError('SOURCE_ARCHIVE_IDENTITY_MISMATCH')
             if 'append_v1' in saved:
                 value['source']['archive_base_raw_key']=saved['receipt']['archive_base_raw_key']
-            checked[key]=True
-            return True
+            checked[key]=decoded
+            return decoded
         key=value.get('source',{}).get('same_session_cached_raw_key')
-        if verified(key):return cached
+        if verified(key):return checked[key]
         identity=ctx.get('execution_identity',{})
         if (not cached or cached.get('security_id')!=stock['code']
             or cached.get('_calculated_as_of')!=as_of
@@ -636,7 +639,7 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
             or not verified(cached.get('_source_raw_key'))):
             raise RuntimeError('SOURCE_ARCHIVE_BINDING_UNAVAILABLE')
         value['source']={**value['source'],'same_session_cached_raw_key':cached['_source_raw_key']}
-        return cached
+        return checked[cached['_source_raw_key']]
     def publish(value,model=None):
         apply_price_position(value['screening_row'],value.get('snapshots',{}).get(as_of))
         no_trade=set(stock.get('confirmed_no_trade_sessions',[]))
@@ -678,7 +681,8 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
             raise RuntimeError('IMMUTABLE_FRAME_CONFLICT')
         return completed(existing,etag)
     # The first upgraded run lazily migrates existing one-stock caches.
-    if cache is None:
+    legacy_model = cache is None
+    if legacy_model:
         cache,_=store.get(f'collector/chips/model/{stock["code"]}.json')
     previous_slot=ctx.get('previous_slot')
     if previous_slot:
@@ -705,19 +709,29 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
                 or previous.get('source_audit',{}).get('official_no_trade_evidence'))
             and compatible_suspension_evidence(previous,ctx.get('execution_identity',{}))
             and compatible_ready_model(previous,ctx.get('execution_identity',{}))):
-            cached=preserve_archive(previous,cached)
+            verified_input=preserve_archive(previous,cached)
             if (cached and cached.get('_source_history')
                 and cached.get('_history_adapter_sha256')==ctx.get('execution_identity',{}).get('history_adapter_sha256')
                 and cached.get('_source_bundle_sha256')==previous.get('source',{}).get('sha256')):
                 row=previous['screening_row']
-                screen_stock={**stock,'reference_close_verified':cached.get('_source_provider')!='THS_UNADJUSTED',
-                    'confirmed_no_trade_sessions':cached.get('_confirmed_no_trade_sessions',[])}
-                row.update(evaluate(screen_stock,cached['_source_history'],previous.get('snapshots',{}).get(as_of)))
+                # Re-screen the hash-verified archive, never the mutable model's copy of its rows.
+                lines=verified_input['data']['klines']
+                no_trade=verified_input.get('confirmed_no_trade_sessions',[])
+                provider=previous['source'].get('provider','EASTMONEY')
+                screen_stock={**stock,'reference_close_verified':provider!='THS_UNADJUSTED',
+                    'confirmed_no_trade_sessions':no_trade}
+                row.update(evaluate(screen_stock,lines,previous.get('snapshots',{}).get(as_of)))
                 if references:previous['historical_limit_reference']=references
                 previous.update(dataset_id=dataset,recorded_at=now(),reused_from_generation=previous_slot,
                     calculation_execution_identity=previous.get('calculation_execution_identity',previous['execution_identity']),
                     execution_identity=ctx.get('execution_identity'),screening_row=row,listing_context=listing_context(stock))
-                return publish(previous)
+                migrate=(legacy_model and cached.get('security_id')==stock['code']
+                    and cached.get('_calculated_as_of')==as_of
+                    and cached.get('_model_code_sha256')==ctx['execution_identity']['model_implementation_sha256']
+                    and cached.get('_source_raw_key')==previous['source']['same_session_cached_raw_key']
+                    and cached.get('_source_history')==lines and cached.get('_source_provider')==provider
+                    and cached.get('_confirmed_no_trade_sessions',[])==no_trade)
+                return publish(previous,cached if migrate else None)
     transient=False
     updated_model=None
     try:
@@ -808,7 +822,7 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
                         'confirmed_no_trade_sessions':repaired.get('confirmed_no_trade_sessions',[])},
                         repaired['data']['klines'],value.get('snapshots',{}).get(as_of)))
                     if references:value['historical_limit_reference']=references
-            except _ArchiveConflict:raise
+            except (_ArchiveConflict, ClientError, BotoCoreError):raise
             except Exception as exc:
                 value['official_no_trade_input_error']={'error':type(exc).__name__,'detail':str(exc)[:200]}
                 reason='OFFICIAL_NO_TRADE_INPUT_REJECTED:'+str(exc)[:160]
@@ -840,6 +854,7 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
                     alternate_receipt['fallback_reason']='PRIOR_PROVIDER_MISSING_REQUESTED_SESSIONS;EXPLICIT_TRADE_STATUS_REQUIRED'
                     row,value,receipt,raw,raw_key=alternate_row,alternate_value,alternate_receipt,alternate_raw,alternate_key
                 else:value['trade_status_fallback_reasons']=alternate_value['reasons']
+            except (ClientError, BotoCoreError):raise
             except Exception as exc:
                 value['trade_status_fallback_error']={'error':type(exc).__name__,'detail':str(exc)[:200]}
         if hashlib.sha256(raw).hexdigest()!=receipt['sha256'] or json.loads(raw)['data']['code']!=stock['code']:
@@ -868,7 +883,8 @@ def _calculate_stock(store,source,stock,ctx,cache,defer_missing,retrying=False):
         if next_state and (not cache or next_state['last_date']>=cache['last_date']):
             bind_cache(next_state,raw,receipt,base)
             updated_model=next_state
-    except _ArchiveConflict:
+    except (_ArchiveConflict, ClientError, BotoCoreError):
+        # A failed S3 operation must leave this dataset resumable, never seal MISSING.
         raise
     except Exception as e:
         transient=type(e).__name__ in TRANSPORT_ERRORS
@@ -943,6 +959,8 @@ def run(store,*,as_of,max_minutes=285,workers=4,local_chips_dir=None):
     lease_etag=store.put('collector/chips/lease.json',{'owner':owner,'expires':lease_expires},match=etag,new=etag is None)
     try:
         current,current_etag=store.get('data/chips/daily/manifest.json')
+        if current and current['as_of'] > as_of:
+            raise ValueError('WOULD_REPLACE_NEWER_BATCH')
         identity=implementation_identity()
         if (current and current['as_of']==as_of and (current.get('market_complete') or current.get('calculation_complete')
             or current.get('operational_complete') is True)
@@ -967,7 +985,8 @@ def run(store,*,as_of,max_minutes=285,workers=4,local_chips_dir=None):
             # Finish the first bootstrap rather than discarding its progress
             # every afternoon. Subsequent sessions reuse its exact model states.
             as_of=state['as_of']
-        if state and state['as_of']>as_of: raise ValueError('WOULD_REPLACE_NEWER_BATCH')
+        if (state and state['as_of']>as_of) or (current and current['as_of']>as_of):
+            raise ValueError('WOULD_REPLACE_NEWER_BATCH')
         resume_dataset=None
         if state and state['as_of']==as_of:
             resume_dataset=state['dataset_id']

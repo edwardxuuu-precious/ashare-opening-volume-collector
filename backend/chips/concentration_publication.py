@@ -49,7 +49,7 @@ class PublicationStorage(Storage):
         try:
             response = self.s3.get_object(Bucket=self.bucket, Key=PUBLICATION)
         except Exception as exc:
-            if getattr(exc, 'response', {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'):
+            if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'):
                 return None, None
             raise
         try:
@@ -142,9 +142,10 @@ def complete_publication(store, source, *, expected_input_fingerprint=None):
     document = store.get(payload_key)
     if not isinstance(document, dict):
         raise ValueError('CONCENTRATION_COMPLETE_PAYLOAD_MISSING')
-    fingerprint = runner.expected_fingerprint(
-        source, members, supported_sessions(source['as_of']), runner.source_closure()) \
-        if expected_input_fingerprint is None else expected_input_fingerprint
+    fingerprint = runner.existing_fingerprint(
+        source, members, supported_sessions(source['as_of']), runner.source_closure(), document.get('input_fingerprint'))
+    if expected_input_fingerprint is not None and expected_input_fingerprint != fingerprint:
+        raise ValueError('CONCENTRATION_COMPLETE_FINGERPRINT_INVALID')
     if not isinstance(fingerprint, str) or not re.fullmatch('[a-f0-9]{64}', fingerprint):
         raise ValueError('CONCENTRATION_COMPLETE_FINGERPRINT_INVALID')
     runner.validate_lineage(document.get('lineage'), source)

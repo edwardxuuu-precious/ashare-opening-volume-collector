@@ -116,6 +116,19 @@ class DatasetGC(unittest.TestCase):
                 root['source_dataset_id'] = A
             if prefix == gc.PROJECTION:
                 root.update(previous_dataset_id=None, archives=[])
+            if prefix in (gc.TRIANGLES, gc.TREND):
+                screen = dict(schema=schema+'.screen.v1', dataset_id=A, rows=[])
+                if prefix == gc.TREND:
+                    screen['source_dataset_id'] = A
+                raw = json.dumps(screen).encode()
+                save(path(prefix, A, 'screening.json'), raw, compress=True)
+                checksum = hashlib.sha256(raw).hexdigest()
+                if prefix == gc.TRIANGLES:
+                    root.update(screening=dict(file='screening.json', bytes=len(raw), sha256=checksum),
+                                bundles=[dict(file='bundle-000.json')])
+                    save(path(prefix, A, 'bundle-000.json'))
+                else:
+                    root.update(screening_sha256=checksum)
             save(prefix + 'manifest.json', root)
             if prefix != gc.SAMPLE:
                 status = dict(schema=schema + '.status.v1', state='COMMITTED', dataset_id=A)
@@ -124,13 +137,11 @@ class DatasetGC(unittest.TestCase):
                 if prefix == gc.CYCLE:
                     status = dict(state='partial')
                 save(prefix + 'status.json', status)
-            if prefix in (gc.PROJECTION, gc.WORKBENCH):
+            if prefix in (gc.PROJECTION, gc.WORKBENCH, gc.TRIANGLES):
                 save(path(prefix, A, 'manifest.json'), root)
-        save(path(gc.TREND, A, 'screening.json'), dict(dataset_id=A, source_dataset_id=A))
         save(path(gc.CHIPS, A), frame(), compress=True)
         save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={}), compress=True)
         self.publication(A)
-        save(path(gc.TRIANGLES, A, 'screening.json'))
         self.stale = path(gc.TREND, B)
         save(self.stale)
 
@@ -151,6 +162,102 @@ class DatasetGC(unittest.TestCase):
             inv = gc.Inventory().scan(self.store)
             gc.report(gc.Plan(self.store, inv, 48), apply, self.store.active_leases(), Counter())
         return json.loads(output.getvalue())
+
+    def scoped(self, *names, apply=True):
+        with patch('sys.argv', ['gc', '--apply' if apply else '--dry-run', '--families', *names]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return gc.run(gc.options(), self.store, Counter())
+
+    def test_fast_families_are_scoped_before_list_and_preserve_all_leases(self):
+        self.s3.page_size = 1
+        triangle = path(gc.TRIANGLES, B, 'bundle-000.json')
+        for key in (triangle, path(gc.RAW, C), path(gc.CHIPS, D), gc.MODEL + CODE + '.json'):
+            self.s3.save(key)
+        for key in gc.LEASES:
+            self.s3.save(key, {'owner': 'idle', 'expiresAt' if key == gc.ACTIONS else 'expires': 0})
+        before = set(self.s3.files)
+        with patch.object(self.s3, 'list_objects_v2', wraps=self.s3.list_objects_v2) as listing:
+            dry = self.scoped('trend_volume,triangles', apply=False)
+            self.assertFalse(self.s3.deletes)
+            result = self.scoped('triangles', 'trend_volume')
+        self.assertEqual(dry['prefixes'], result['prefixes'])
+        self.assertEqual(result['families'], ['trend_volume', 'triangles'])
+        self.assertEqual(result['receipt']['confirmed_objects'], 2)
+        self.assertEqual(before - self.s3.files.keys(), {triangle, self.stale})
+        self.assertTrue(all(self.s3.reads.count(k) >= 6 for k in gc.LEASES))
+        self.assertFalse(any(k.startswith((gc.CHIPS, gc.RAW, gc.MODEL, gc.MODEL_SHARDS)) for k in self.s3.reads))
+        self.assertTrue(all(call.kwargs['Prefix'] and not call.kwargs['Prefix'].startswith(
+            (gc.CHIPS, gc.RAW, gc.MODEL, gc.MODEL_SHARDS)) for call in listing.call_args_list))
+
+    def test_fast_families_refuse_missing_invalid_and_changed_controls(self):
+        for key in (gc.TREND+'manifest.json', gc.TREND+'status.json', path(gc.TREND, A, 'screening.json'),
+                    gc.TRIANGLES+'manifest.json', gc.TRIANGLES+'status.json', path(gc.TRIANGLES, A, 'manifest.json')):
+            original = self.s3.files.pop(key)
+            with self.subTest(key=key), self.assertRaises(gc.Unsafe):
+                self.scoped('trend_volume,triangles')
+            self.s3.save(key, dict(dataset_id=B))
+            with self.subTest(key=key), self.assertRaises(gc.Unsafe):
+                self.scoped('trend_volume,triangles')
+            self.s3.files[key] = original
+        for key in gc.LEASES:
+            self.s3.save(key, {'owner': 'writer', 'expiresAt' if key == gc.ACTIONS else 'expires': time.time()+300})
+            with self.assertRaisesRegex(gc.Unsafe, 'writer lease'):
+                self.scoped('trend_volume')
+            del self.s3.files[key]
+        inv = gc.Inventory(('trend_volume',)).scan(self.store)
+        plan = gc.Plan(self.store, inv, 48)
+        plan.discover()
+        self.s3.save(gc.TREND+'status.json', modified=time.time())
+        with self.assertRaisesRegex(gc.Unsafe, 'control changed'):
+            plan.delete(Counter())
+        self.assertFalse(self.s3.deletes)
+
+    def test_raw_only_protects_unselected_frames_and_daily_only_skips_replay(self):
+        self.s3.save(path(gc.CHIPS, B), frame(B, reused_from_generation=C))
+        self.s3.save(path(gc.RAW, C))
+        self.s3.save(path(gc.RAW, D))
+        raw = self.scoped('chips_raw')
+        self.assertEqual(raw['prefixes'][gc.RAW]['reclaimable']['ids'], [D])
+        self.assertIn(path(gc.RAW, C), self.s3.files)
+        self.assertIn(path(gc.CHIPS, B), self.s3.files)
+        self.s3.reads.clear()
+        self.s3.save(path(gc.TREND, B, 'screening.json'), dict(dataset_id=B, source_dataset_id=A))
+        self.scoped('chips_daily')
+        self.assertNotIn(path(gc.CHIPS, B), self.s3.files)
+        self.assertNotIn(path(gc.CHIPS, A), self.s3.reads)
+        self.assertIn(path(gc.RAW, C), self.s3.files)
+        self.assertIn(self.stale, self.s3.files)
+
+    def test_scoped_published_output_validation_and_unpublished_drafts(self):
+        draft = path(gc.TREND, C, 'bundle-01.json')
+        self.s3.save(draft, modified=time.time())
+        self.assertEqual(self.scoped('trend_volume', apply=False)['prefixes'][gc.TREND]['reclaimable']['ids'], [B])
+        for key in (path(gc.TRIANGLES, A, 'bundle-000.json'), path(gc.TRIANGLES, A, 'screening.json')):
+            original = self.s3.files.pop(key)
+            with self.assertRaises(gc.Unsafe):
+                self.scoped('trend_volume,triangles')
+            self.s3.files[key] = original
+        for prefix in (gc.TREND, gc.TRIANGLES):
+            key = path(prefix, A, 'screening.json')
+            original = self.s3.files[key]
+            self.s3.save(key, b'{', compress=True)
+            with self.assertRaisesRegex(gc.Unsafe, 'digest mismatch'):
+                self.scoped('trend_volume,triangles')
+            self.s3.files[key] = original
+        key = gc.TREND+'manifest.json'
+        invalid = json.dumps(dict(dataset_id=A, source_dataset_id=A, schema='wrong', rows=[])).encode()
+        self.s3.save(path(gc.TREND, A, 'screening.json'), invalid)
+        self.s3.save(key, dict(json.loads(self.s3.files[key][0]), screening_sha256=hashlib.sha256(invalid).hexdigest()))
+        with self.assertRaises(gc.Unsafe):
+            self.scoped('trend_volume')
+        self.assertFalse(self.s3.deletes)
+
+    def test_filter_rejects_typos_empty_or_mixed_all(self):
+        for names in ((), ('all,trend_volume',), ('chips_raw,',), ('trend_volume', 'trend_volume'), ('chip',)):
+            with self.assertRaises(SystemExit):
+                self.scoped(*names)
+        self.assertEqual(self.scoped('all', apply=False)['prefixes'], self.run_gc()['prefixes'])
+        self.assertFalse(self.s3.deletes)
 
     def test_default_dry_run_disjoint_totals_and_pagination(self):
         with patch('sys.argv', ['gc']):
@@ -354,7 +461,11 @@ class DatasetGC(unittest.TestCase):
             save(path(gc.PROJECTION, gen, 'manifest.json'), dict(dataset_id=gen, source_dataset_id=E,
                  archives=[dict(dataset_id=D)] if gen == C else []))
         save(path(gc.PROJECTION, F, 'batch.json'))
-        save(path(gc.TREND, A, 'screening.json'), dict(dataset_id=A, source_dataset_id=G))
+        screen = dict(schema=gc.SCHEMAS[gc.TREND]+'.screen.v1', dataset_id=A, source_dataset_id=G, rows=[])
+        save(path(gc.TREND, A, 'screening.json'), screen)
+        key = gc.TREND+'manifest.json'
+        save(key, dict(json.loads(self.s3.files[key][0]), source_dataset_id=G,
+                       screening_sha256=hashlib.sha256(json.dumps(screen).encode()).hexdigest()))
         for gen in (E, G, H, '105823211e44568a', 'c9b4155a3e9c87e4', 'b6b7196f317c4f9f'):
             save(path(gc.CHIPS, gen), frame(gen))
         summary = self.plan().summary()

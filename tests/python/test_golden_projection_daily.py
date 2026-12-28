@@ -148,6 +148,24 @@ class ProjectionDailyTests(unittest.TestCase):
                 self.run_daily(store)
             self.assertEqual(store.values[daily.PREFIX + 'manifest.json']['dataset_id'], previous['dataset_id'])
 
+    def test_previous_identity_and_date_are_required_for_both_reader_formats(self):
+        for legacy in (True, False):
+            for field in ('schema', 'dataset_id', 'as_of', 'code'):
+                with self.subTest(legacy=legacy, field=field):
+                    store, prefix, previous = self.with_previous(legacy)
+                    detail = (store.values[prefix + '000001.json'] if legacy else
+                              store.values[prefix + bundle_name('000001')]['details']['000001'])
+                    detail[field] = '2026-10-26' if field == 'as_of' else 'mismatch'
+                    with self.assertRaisesRegex(RuntimeError, 'PREVIOUS_PROJECTION_DETAIL_INVALID'):
+                        self.run_daily(store)
+                    self.assertEqual(store.values[daily.PREFIX+'manifest.json']['dataset_id'], previous['dataset_id'])
+        store, prefix, previous = self.with_previous(True)
+        prior = store.values[daily.PREFIX+'manifest.json']
+        current = dict(prior, as_of=AS_OF, previous_dataset_id=prior['dataset_id'])
+        store.seed(prefix+'manifest.json', dict(prior, schema='wrong'))
+        with self.assertRaisesRegex(ValueError, 'PREVIOUS_PROJECTION_PUBLICATION_INVALID'):
+            daily.previous_publication(store, current, AS_OF)
+
     def test_manifest_commit_failure_resumes_exact_immutable_results(self):
         store = FakeStore()
         original = store.put

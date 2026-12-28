@@ -299,6 +299,14 @@ class DispatcherDecisionTests(unittest.TestCase):
 
 
 class DispatcherExecutionTests(unittest.TestCase):
+    def test_status_timeout_with_no_response_is_preserved_and_does_not_dispatch(self):
+        from botocore.exceptions import ReadTimeoutError
+        s3 = MemoryS3(status())
+        with patch.object(s3, 'get_object', side_effect=ReadTimeoutError(endpoint_url='offline')), \
+                self.assertRaises(ReadTimeoutError):
+            dispatch_once({}, s3, 'bucket', self.fail, at('07:00'))
+        self.assertFalse(s3.writes)
+
     def test_legacy_catchup_storm_stops_before_token_or_write(self):
         s3 = MemoryS3(status(targets={"2026-09-07": {"pendingCount": 1}}))
         s3.data[STATE_KEY] = {"attempts": {"catchup:2026-09-07": {"failures": 561, "runId": 22}}}
@@ -306,6 +314,36 @@ class DispatcherExecutionTests(unittest.TestCase):
             result = dispatch_once({"phase": phase}, s3, "bucket", self.fail, at("07:00"))
             self.assertEqual(result, {"dispatched": False, "reason": "catchup_failure_limit"})
         self.assertFalse(s3.writes)
+
+    def test_december_legacy_ledger_survives_trim_without_backlog_and_never_dispatches(self):
+        now = at("07:00", "2026-12-28")
+        day = "2026-12-07"
+        s3 = MemoryS3(status(calendarDates=[day, "2026-12-28"], calendarValidThrough="2026-12-31",
+                             targetDate=day, pendingCount=1))
+        ledger = {"attempts": {"catchup:" + day: {"failures": 561, "lastDispatchAt": day+"T09:00:00Z"}}}
+        trim_ledger(ledger, now)
+        s3.data[STATE_KEY] = ledger
+        for phase in ("watchdog", "catchup"):
+            self.assertEqual(dispatch_once({"phase": phase}, s3, "bucket", self.fail, now),
+                             {"dispatched": False, "reason": "catchup_failure_limit"})
+        self.assertFalse(s3.writes)
+
+    def test_collection_status_fallback_preserves_progress_and_defers_healthy_late_slot(self):
+        github = FakeGitHub()
+        s3 = MemoryS3({})
+        fallback = "data/collection-status.json"
+        s3.data[fallback] = status(targetDate="2026-09-07", pendingCount=1)
+        key = "catchup:2026-09-07"
+        s3.data[STATE_KEY] = {"attempts": {key: {"failures": 5, "backlog": {"pendingCount": 2}}}}
+        self.assertTrue(dispatch_once({}, s3, "bucket", lambda: github, at("07:00"))["dispatched"])
+        record = s3.data[STATE_KEY]["attempts"][key]
+        self.assertEqual((record["failures"], record["backlog"]), (0, {"pendingCount": 1}))
+        day = "2026-09-08"
+        s3.data[fallback] = status(latestDate=day, dataComplete=True, priceDataComplete=True)
+        primary = dict(state="submitted", as_of=day, auto_slot="primary", runId=1, successfulRunId=1)
+        s3.data[STATE_KEY]["attempts"]["chips:"+day+":primary"] = primary
+        self.assertEqual(dispatch_chips_once({}, s3, "bucket", self.fail, at("21:22"))["reason"],
+                         "chip_native_catchup")
 
     def test_nth_stalled_failure_stops_even_after_backoff_until_real_progress(self):
         now, github = at("08:00"), FakeGitHub()

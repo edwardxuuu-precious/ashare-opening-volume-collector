@@ -54,11 +54,21 @@ def previous_session(day):
     raise ValueError('PREVIOUS_MARKET_SESSION_UNAVAILABLE')
 
 
-def read_json(s3, bucket, key):
-    stream = s3.get_object(Bucket=bucket, Key=key)['Body']
-    raw = stream.read(8*1024*1024+1)
+def _read_body(obj):
+    stream = obj['Body']
+    try:
+        raw = stream.read(8*1024*1024+1)
+    finally:
+        stream.close()
     if len(raw) > 8*1024*1024:
         raise ValueError('HISTORY_OBJECT_READ_BOUND_EXCEEDED')
+    if len(raw) != obj.get('ContentLength', len(raw)):
+        raise OSError('HISTORY_INCOMPLETE_READ')
+    return raw
+
+
+def read_json(s3, bucket, key):
+    raw = _read_body(s3.get_object(Bucket=bucket, Key=key))
     if raw[:2] == b'\x1f\x8b':
         raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read(16*1024*1024+1)
     if len(raw) > 16*1024*1024:
@@ -87,10 +97,13 @@ def archive_bytes(saved, code, expected, read_base):
         if not isinstance(text, str) or len(text) > 3*1024*1024:
             raise ValueError('HISTORY_RAW_SOURCE_BOUND_EXCEEDED')
         value = base64.b64decode(text, validate=True)
-        if wrapper.get('receipt', {}).get('sha256') != digest or hashlib.sha256(value).hexdigest() != digest:
+        if (not isinstance(wrapper.get('receipt'), dict) or wrapper['receipt'].get('sha256') != digest
+                or hashlib.sha256(value).hexdigest() != digest):
             raise ValueError('HISTORY_RAW_SOURCE_HASH_MISMATCH')
         return value
 
+    if not isinstance(saved, dict) or not isinstance(saved.get('receipt'), dict):
+        raise ValueError('HISTORY_ARCHIVE_INVALID')
     if 'append_v1' not in saved:
         return full(saved, expected)
     delta = saved['append_v1']
@@ -102,7 +115,9 @@ def archive_bytes(saved, code, expected, read_base):
         raise ValueError('HISTORY_ARCHIVE_BASE_KEY_INVALID')
     value = json.loads(full(read_base(base), delta['base_sha256']))
     lines = delta['lines']
-    if value['data']['code'] != code or not isinstance(lines, list) or not 1 <= len(lines) <= 64:
+    if (not isinstance(value, dict) or not isinstance(value.get('data'), dict)
+            or value['data'].get('code') != code or not isinstance(value['data'].get('klines'), list)
+            or not isinstance(lines, list) or not 1 <= len(lines) <= 64):
         raise ValueError('HISTORY_ARCHIVE_APPEND_INVALID')
     value['data']['klines'].extend(lines)
     value['confirmed_no_trade_sessions'] = delta['no_trade']
@@ -117,10 +132,13 @@ def load_archive(s3, bucket, frame):
     expected = frame.get('source',{}).get('sha256')
     if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):
         raise ValueError('HISTORY_SOURCE_HASH_REQUIRED')
+    denied = None
     for key in archive_keys(frame):
         try:
             saved = read_json(s3,bucket,key)
-            if saved.get('receipt',{}).get('sha256') != expected:
+            if not isinstance(saved, dict) or not isinstance(saved.get('receipt'), dict):
+                raise ValueError('HISTORY_ARCHIVE_INVALID')
+            if saved['receipt'].get('sha256') != expected:
                 continue
             if ('append_v1' in saved and saved['receipt'].get('archive_base_raw_key')
                     != frame['source'].get('archive_base_raw_key')):
@@ -129,10 +147,13 @@ def load_archive(s3, bucket, frame):
             return raw, key
         except Exception as exc:
             # Without ListBucket, a missing immutable candidate may be 403.
-            code = getattr(exc,'response',{}).get('Error',{}).get('Code')
-            if code in ('NoSuchKey','AccessDenied','404','403'):
-                continue
-            raise
+            code = (getattr(exc,'response',None) or {}).get('Error',{}).get('Code')
+            if code in ('AccessDenied','403'):
+                denied = exc
+            elif code not in ('NoSuchKey','404'):
+                raise
+    if denied is not None:
+        raise denied  # No verified alternative. Do not disguise an IAM failure as a model gap.
     raise ValueError('HASH_BOUND_HISTORICAL_SOURCE_UNAVAILABLE')
 
 
@@ -251,10 +272,7 @@ class ImmutableHistoryStore:
             value=self.values.get(identity)
             if value is not None:self.values.move_to_end(identity)
         if value is None:
-            body=self.store.get_object(Bucket=Bucket,Key=Key)['Body']
-            try:value=body.read(8*1024*1024+1)
-            finally:body.close()
-            if len(value)>8*1024*1024:raise ValueError('HISTORY_OBJECT_READ_BOUND_EXCEEDED')
+            value=_read_body(self.store.get_object(Bucket=Bucket,Key=Key))
             with self.lock:
                 if identity not in self.values and len(value)<=self.max_bytes:
                     self.values[identity]=value;self.size+=len(value)

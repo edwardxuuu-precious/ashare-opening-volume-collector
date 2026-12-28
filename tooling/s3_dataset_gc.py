@@ -51,6 +51,8 @@ ACTIONS = 'collector/actions-lease.json'
 LEASES = (ACTIONS, PRIVATE + 'lease.json', PROJECTION + 'lease.json',
           TREND + 'lease.json', TRIANGLES + 'lease.json', WORKBENCH + 'update-lease.json')
 FAMILIES = (CHIPS, PROJECTION, TREND, TRIANGLES, WORKBENCH, CYCLE, SAMPLE)
+SELECTABLE = {'trend_volume': TREND, 'triangles': TRIANGLES, 'golden_projection': PROJECTION,
+              'chips_daily': CHIPS, 'chips_raw': RAW}
 ROOTS = {prefix + name + '.json': prefix for prefix in FAMILIES
          for name in (('manifest',) if prefix == SAMPLE else ('manifest', 'status'))}
 ROOTS.update({STATE: CHIPS, PUBLICATION: CHIPS})
@@ -132,7 +134,7 @@ class Store:
             check(token and token != args.get('ContinuationToken'), 'broken LIST pagination')
             args['ContinuationToken'] = token
 
-    def read(self, key, etag=None, *, optional=False):
+    def read(self, key, etag=None, *, optional=False, expected_sha=None, expected_size=None):
         limit = 128 * 1024 * 1024 if key == STATE or key.startswith(PRIVATE + 'recovery/') else 24 * 1024 * 1024
         if key.startswith(MODEL_SHARDS):
             limit = 256 * 1024 * 1024
@@ -165,6 +167,10 @@ class Store:
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as compressed:
                 data = compressed.read(limit + 1)
             check(len(data) <= limit, f'decoded limit: {key}')
+        if expected_sha is not None:
+            check(hashlib.sha256(data).hexdigest() == expected_sha, f'digest mismatch: {key}')
+        if expected_size is not None:
+            check(len(data) == expected_size, f'decoded size mismatch: {key}')
         try:
             value = json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_number)
         except (ValueError, Unsafe) as exc:
@@ -211,7 +217,13 @@ def family(key):
 
 
 class Inventory:
-    def __init__(self):
+    def __init__(self, families=tuple(SELECTABLE)):
+        check(families and set(families) <= SELECTABLE.keys(), 'invalid GC families')
+        self.selected = frozenset(SELECTABLE[name] for name in families)
+        # Neither leaf has incoming references from the chip graph. All other
+        # combinations use full discovery, including unselected consumers.
+        self.leaves_only = self.selected <= {TREND, TRIANGLES}
+        self.roots = {k for k, prefix in ROOTS.items() if not self.leaves_only or prefix in self.selected}
         self.groups = defaultdict(dict)
         self.controls = {}
         self.started = time.time()
@@ -229,7 +241,14 @@ class Inventory:
             branches = []
             return branches, list(store.listing(prefix, branches=branches if prefix in SPLIT else None))
 
-        pending = ['']
+        pending = sorted(self.selected) if self.leaves_only else ['']
+        if self.leaves_only:
+            # Record absent as well as released leases for drift detection.
+            for key in LEASES:
+                if not key.startswith(tuple(self.selected)):
+                    for name, item in store.listing(key):
+                        if name == key:
+                            self.add(name, item)
         with ThreadPoolExecutor(store.workers) as pool:
             while pending:
                 children = []
@@ -238,7 +257,7 @@ class Inventory:
                     for key, item in items:
                         self.add(key, item)
                 pending = children
-        check(ROOTS.keys() <= self.controls.keys(), f'missing controls: {sorted(ROOTS.keys() - self.controls.keys())}')
+        check(self.roots <= self.controls.keys(), f'missing controls: {sorted(self.roots - self.controls.keys())}')
         return self
 
 
@@ -372,14 +391,47 @@ class Plan:
             result.append((key, doc))
         return result
 
+    def published_screen(self, prefix, doc):
+        gen = doc['dataset_id']
+        group = self.inv.groups.get((prefix, gen), {})
+        base = prefix + gen + '/'
+        key = base + 'screening.json'
+        check(key in group, f'missing published screening: {key}')
+        size = None
+        if prefix == TRIANGLES:
+            immutable = base + 'manifest.json'
+            check(immutable in group and self.store.read(immutable, group[immutable].etag) == doc,
+                  f'invalid published manifest: {immutable}')
+            screen, bundles = doc.get('screening'), doc.get('bundles')
+            check(isinstance(screen, dict) and screen.get('file') == 'screening.json'
+                  and isinstance(bundles, list) and bundles, f'invalid output list: {immutable}')
+            sha, size = screen.get('sha256'), screen.get('bytes')
+            check(type(size) is int and size > 0, f'invalid screening size: {immutable}')
+            seen = set()
+            for bundle in bundles:
+                name = bundle.get('file') if isinstance(bundle, dict) else None
+                check(isinstance(name, str) and re.fullmatch(r'bundle-[0-9]{3}\.json', name)
+                      and name not in seen and base+name in group, f'invalid published bundle: {immutable}')
+                seen.add(name)
+        else:
+            sha = doc.get('screening_sha256')
+        check(isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha), f'invalid screening digest: {key}')
+        value = self.store.read(key, group[key].etag, expected_sha=sha, expected_size=size)
+        check(value.get('schema') == SCHEMAS[prefix] + '.screen.v1' and value.get('dataset_id') == gen
+              and value.get('as_of') == doc.get('as_of') and isinstance(value.get('rows'), list), key)
+        if prefix == TREND:
+            check(value.get('source_dataset_id') == doc['source_dataset_id'], key)
+            self.links(prefix, value, key)
+
     def discover(self):
         self.complete = False
         self.discover_roots()
-        self.replay()
+        if RAW in self.inv.selected:
+            self.replay()
         self.complete = True
 
     def discover_roots(self):
-        check(ROOTS.keys() <= self.inv.controls.keys(), 'incomplete inventory')
+        check(self.inv.roots <= self.inv.controls.keys(), 'incomplete inventory')
         # Fixed consumers in src/lib/video-space.ts and tooling/verify_chip_performance.py.
         for gen in ('31c3b953170dd239', *VIDEO_SEEDS):
             self.pin(PROJECTION, gen, 'video-space')
@@ -389,18 +441,22 @@ class Plan:
             prefix, gen = pair
             if not gen:
                 continue
-            if prefix not in LAYOUT:
+            if prefix not in self.inv.selected:
                 self.pin(*pair, 'inventory only')
             elif max(item.modified for item in group.values()) >= self.cutoff:
                 self.pin(*pair, 'age')
             elif any(not LAYOUT[prefix].fullmatch(k[len(prefix) + 17:]) for k in group):
                 self.pin(*pair, 'unknown layout')
+        visited = set()
         for key, item in self.inv.controls.items():
             if key in LEASES or key.startswith((MODEL, MODEL_SHARDS)):
                 continue
             doc = self.store.read(key, item.etag)
             validate_control(key, doc)
             self.links(ROOTS.get(key, WORKBENCH), doc, key)
+            if key in (TREND + 'manifest.json', TRIANGLES + 'manifest.json'):
+                self.published_screen(ROOTS[key], doc)
+                visited.add((ROOTS[key], doc['dataset_id']))
             if key == CHIPS + 'manifest.json' and 'raw_lineage_sha256' in doc:
                 gen = doc['dataset_id']
                 index = f'{CHIPS}{gen}/raw-lineage.json'
@@ -412,10 +468,14 @@ class Plan:
                                                     for _, v in fields(doc))
             if key.startswith(ANNOTATIONS):
                 self.stats['annotations'] += 1
-        visited = set()
+        # Old trend screens can pin chip generations. Only daily chip GC
+        # needs these edges; incomplete drafts have no outgoing trend links.
+        consumers = {PROJECTION, WORKBENCH}
+        if CHIPS in self.inv.selected:
+            consumers.add(TREND)
         with ThreadPoolExecutor(self.store.workers) as pool:
             while True:
-                pending = {pair for pair in self.reasons if pair[0] in (TREND, PROJECTION, WORKBENCH)
+                pending = {pair for pair in self.reasons if pair[0] in consumers
                            and pair in self.inv.groups} - visited
                 if not pending:
                     break
@@ -423,6 +483,8 @@ class Plan:
                     for key, doc in docs:
                         self.links(pair[0], doc, key)
                 visited.update(pending)
+        if RAW not in self.inv.selected:
+            return
         for gen in VIDEO_SEEDS:
             for key in self.inv.groups.get((PROJECTION, gen), {}):
                 check(STOCK.fullmatch(key.rsplit('/', 1)[-1]), f'unknown video seed: {key}')
@@ -573,7 +635,7 @@ class Plan:
 
     def eligible(self, pair):
         check(self.complete, 'incomplete reference scan')
-        return pair[0] in LAYOUT and bool(pair[1]) and pair not in self.reasons
+        return pair[0] in self.inv.selected and bool(pair[1]) and pair not in self.reasons
 
     def summary(self):
         result = {}
@@ -594,17 +656,22 @@ class Plan:
                 row['GiB'] = row['bytes'] / GIB
         for row in total.values():
             row['GiB'] = row['bytes'] / GIB
-        return {'prefixes': result, 'total': total, 'evidence': self.stats,
+        return {'families': [name for name, p in SELECTABLE.items() if p in self.inv.selected],
+                'inventory_scope': 'selected_and_leases' if self.inv.leaves_only else 'bucket',
+                'prefixes': result, 'total': total, 'evidence': self.stats,
                 'absent_fixed_chips': sorted(gen for (prefix, gen), reasons in self.reasons.items()
-                                             if prefix == CHIPS and 'fixed reader' in reasons
+                                             if not self.inv.leaves_only and prefix == CHIPS and 'fixed reader' in reasons
                                              and (prefix, gen) not in self.inv.groups)}
 
     def changed_controls(self):
         def check_prefix(prefix):
             listing = self.store.listing(prefix, branches=None if prefix in CONTROL_PREFIXES else [])
-            return {k: item for k, item in listing if k in ROOTS or k in LEASES or k.startswith(CONTROL_PREFIXES)}
+            return {k: item for k, item in listing if k in self.inv.roots or k in LEASES
+                    or (not self.inv.leaves_only and k.startswith(CONTROL_PREFIXES))}
 
-        parents = {key.rpartition('/')[0] + '/' for key in (*ROOTS, *LEASES)} | set(CONTROL_PREFIXES)
+        parents = {key.rpartition('/')[0] + '/' for key in (*self.inv.roots, *LEASES)}
+        if not self.inv.leaves_only:
+            parents.update(CONTROL_PREFIXES)
         with ThreadPoolExecutor(self.store.workers) as pool:
             latest = {k: v for result in pool.map(check_prefix, parents) for k, v in result.items()}
         return sorted(k for k in latest.keys() | self.inv.controls.keys()
@@ -670,7 +737,7 @@ def run(args, store, receipt):
     if args.apply:
         check(not initial, f'writer lease: {initial}')
         store.frame_pins.clear()
-    inventory = Inventory().scan(store)
+    inventory = Inventory(getattr(args, 'families', tuple(SELECTABLE))).scan(store)
     print('Listed', sum(map(len, inventory.groups.values())), 'current objects', file=sys.stderr)
     plan = Plan(store, inventory, args.min_age_hours)
     return report(plan, args.apply, initial, receipt)
@@ -683,10 +750,18 @@ def options():
     parser.add_argument('--region', default='us-east-1')
     parser.add_argument('--workers', type=int, default=16)
     parser.add_argument('--min-age-hours', type=int, default=48)
+    parser.add_argument('--families', nargs='+', action='extend', metavar='NAME',
+                        help='all (default) or comma/space-separated: ' + ', '.join(SELECTABLE))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='read-only (default)')
     mode.add_argument('--apply', action='store_true', help='delete in a quiescent maintenance window')
     args = parser.parse_args()
+    names = [name for group in (args.families or ['all']) for name in group.split(',')]
+    if names == ['all']:
+        names = list(SELECTABLE)
+    if not set(names) <= SELECTABLE.keys() or len(set(names)) != len(names):
+        parser.error('choose all alone or unique families from ' + ', '.join(SELECTABLE))
+    args.families = tuple(names)
     if args.min_age_hours < 48 or not 1 <= args.workers <= 64:
         parser.error('require --min-age-hours >= 48 and 1..64 workers')
     return args

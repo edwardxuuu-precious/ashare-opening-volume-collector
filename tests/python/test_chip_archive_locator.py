@@ -148,6 +148,34 @@ class ArchiveLocator(unittest.TestCase):
                 self.assertEqual(replay['comparison_status'], 'READY')
                 self.assertEqual(replay['input_archive_key'], key)
 
+    def test_verified_archive_controls_screen_even_when_model_history_is_damaged(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                self.store = ArchiveStore()
+                self.store.put('collector/chips/lease.json', {'owner': self.owner, 'expires': time.time()+600})
+                ctx = self.make_ready(price_excluded=True, legacy=legacy)
+                model = (self.store.data[f'collector/chips/model/{CODE}.json'] if legacy else
+                         self.store.data[shard_key(CODE)]['models'][CODE])
+                model['_source_history'][-1] = model['_source_history'][-1].replace('4.50', '9.50')
+                row = _calculate(self.store, NoSource(), STOCK,
+                                 {**ctx, 'slot': SECOND, 'dataset': SECOND, 'previous_slot': FIRST})
+                self.assertEqual(row['chip_status'], 'READY')
+                self.assertEqual(row['close_cny'], '4.50')
+                if legacy:
+                    self.assertNotIn(shard_key(CODE), self.store.data)
+
+    def test_verified_same_day_legacy_model_migrates_once_without_rewriting_legacy(self):
+        ctx = self.make_ready(price_excluded=True, legacy=True)
+        key = f'collector/chips/model/{CODE}.json'
+        self.store.reads.clear()
+        self.store.writes.clear()
+        for slot, prior in [(SECOND, FIRST), (THIRD, SECOND)]:
+            _calculate(self.store, NoSource(), STOCK, {**ctx, 'slot': slot, 'dataset': slot, 'previous_slot': prior})
+        self.assertEqual(self.store.reads.count(key), 1)
+        self.assertNotIn(key, self.store.writes)
+        self.assertEqual(self.store.writes.count(shard_key(CODE)), 1)
+        self.assertEqual(self.store.data[shard_key(CODE)]['models'][CODE], self.store.data[key])
+
     def test_good_locator_needs_one_raw_read_and_model_cache_for_rescreen(self):
         ctx = self.make_ready(price_excluded=True)
         raw_key = f'collector/chips/raw/{FIRST}/{CODE}.json'

@@ -361,7 +361,7 @@ def run_guard(fetch, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep,
 def read_metadata(client, bucket, key):
     try: response = client.get_object(Bucket=bucket, Key=key)
     except Exception as exc:
-        if getattr(exc, 'response', {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'): return None
+        if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'): return None
         raise
     with response['Body'] as stream: raw = stream.read(MAX_METADATA_BYTES+1)
     if len(raw) > MAX_METADATA_BYTES: raise ValueError('METADATA_READ_BOUND')
@@ -378,7 +378,7 @@ def claim_repair(client, bucket, key, marker):
         client.put_object(Bucket=bucket, Key=key, Body=json.dumps(marker,separators=(',',':')).encode(),
             ContentType='application/json', ServerSideEncryption='AES256', CacheControl='no-store', IfNoneMatch='*')
     except Exception as exc:
-        if getattr(exc, 'response', {}).get('Error', {}).get('Code') in ('PreconditionFailed','ConditionalRequestConflict','412','409'):
+        if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') in ('PreconditionFailed','ConditionalRequestConflict','412','409'):
             return False
         raise
     return True
@@ -392,7 +392,7 @@ def claim_slot(client, bucket, key, marker):
         client.put_object(Bucket=bucket, Key=key, Body=json.dumps(marker,separators=(',',':')).encode(),
             ContentType='application/json', ServerSideEncryption='AES256', CacheControl='no-store', IfNoneMatch='*')
     except Exception as exc:
-        if getattr(exc, 'response', {}).get('Error', {}).get('Code') in ('PreconditionFailed','ConditionalRequestConflict','412','409'):
+        if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') in ('PreconditionFailed','ConditionalRequestConflict','412','409'):
             return False
         raise
     return True
