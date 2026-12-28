@@ -80,9 +80,9 @@ resources = {
             'Version': '2012-10-17', 'Statement': [
                 {'Effect': 'Allow', 'Action': ['cognito-idp:AdminInitiateAuth'], 'Resource': get('UserPool', 'Arn')},
                 {'Effect': 'Allow', 'Action': ['s3:GetObject'], 'Resource': sub('${DataBucket.Arn}/data/*')},
-                {'Effect': 'Allow', 'Action': ['s3:GetObject'], 'Resource': sub('${DataBucket.Arn}/collector/chips/raw/*')},
                 {'Effect': 'Allow', 'Action': ['logs:CreateLogStream', 'logs:PutLogEvents'],
                  'Resource': sub('arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/stock-auth-api:*')},
+                {'Effect': 'Allow', 'Action': ['s3:GetObject'], 'Resource': sub('${DataBucket.Arn}/collector/chips/raw/*')},
                 {'Effect': 'Allow', 'Action': ['s3:PutObject'], 'Resource': sub('${DataBucket.Arn}/data/golden-workbench/annotations/*.json')},
             ]}}],
     }},
