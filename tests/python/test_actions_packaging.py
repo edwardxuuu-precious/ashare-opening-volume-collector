@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from deploy.actions.infrastructure import template
@@ -47,6 +48,10 @@ backend/chips/display.py
 backend/chips/limit_reference.py
 backend/chips/golden.py
 backend/chips/price_geometry.py
+backend/chips/handoff.py
+backend/chips/model_shards.py
+backend/chips/raw_cache.py
+backend/detail_bundles.py
 backend/chips/history.py
 backend/chips/stability.py
 backend/chips/suspension_evidence.py
@@ -149,9 +154,43 @@ class ActionsPackagingTests(unittest.TestCase):
                                  for name in manifest for part in Path(name).parts))
             self.assertNotIn('backend/server/service.py',manifest)
             self.assertNotIn('deploy/auth/accounts.py',manifest)
+            for name in ('chips.yml', 'golden.yml', 'golden-projection.yml', 'trend-volume.yml'):
+                self.assertIn("github.event.workflow_run.conclusion == 'success'",
+                              (out/'.github/workflows'/name).read_text())
+            chips = (out/'.github/workflows/chips.yml').read_text()
+            for name in ('golden.yml', 'golden-projection.yml', 'trend-volume.yml'):
+                if name == 'golden.yml':
+                    self.assertIn('uses: ./.github/workflows/' + name, chips)
+                else:
+                    self.assertNotIn('uses: ./.github/workflows/' + name, chips)
+                    self.assertIn('backend.' + Path(name).stem.replace('-', '_') + '.daily', chips)
+                child = (out/'.github/workflows'/name).read_text()
+                self.assertIn('  workflow_call:', child)
+                self.assertNotIn('  workflow_run:', child)
             for name in PUBLIC_WORKFLOWS:
                 self.assertEqual((out/'.github/workflows'/name).read_bytes(),
                                  (root/'.github/workflows'/name).read_bytes())
+
+    def test_workflow_entrypoints_import_from_the_generated_package_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / 'bundle'
+            build(out)
+            subprocess.run([sys.executable, '-I', '-B', '-c', """
+import importlib.util, pathlib, sys
+assert importlib.util.find_spec('backend') is None
+root = pathlib.Path.cwd()
+sys.path.insert(0, str(root))
+from backend.chips import runner, concentration_publication, probe
+from backend.golden_projection import daily as projection
+from backend.trend_volume import daily as trend
+from backend.golden import update
+from tooling import chip_followup_guard, chip_workflow_budget, run_chip_bounded
+for module in (runner, trend, projection):
+    assert module.implementation_identity()['sha256']
+for name, module in tuple(sys.modules.items()):
+    if name.startswith(('backend.', 'tooling.')) and getattr(module, '__file__', None):
+        assert pathlib.Path(module.__file__).is_relative_to(root), module.__file__
+"""], cwd=out, timeout=30, check=True)
 
     def test_public_readme_documents_explicit_pause_switch(self):
         with tempfile.TemporaryDirectory() as folder:

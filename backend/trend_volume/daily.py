@@ -2,7 +2,6 @@
 from __future__ import annotations
 import argparse
 from collections import Counter
-import concurrent.futures
 from datetime import datetime, timedelta, timezone
 import gzip
 import io
@@ -14,6 +13,8 @@ import time
 import uuid
 
 from backend.chips.calendar import sessions
+from backend.chips.handoff import local_frames
+from backend.detail_bundles import MAX_BUNDLE_BYTES, MAX_BUNDLE_DECODED, publish_bundles
 from .model import (RULE_ID, PARAMETER_SHA256, CONTRACT_SHA256, ORIGINAL_V3_SHA256,
                     SIGNAL_STATES, classify_frame, digest, encoded, iso_day, parameter_values, unknown_detail)
 
@@ -42,6 +43,8 @@ def implementation_identity():
     root = Path(__file__).parent
     files = {name: digest((root / name).read_text(encoding='utf-8').replace('\r\n', '\n').encode())
              for name in ('types.py', 'frozen_v3.py', 'model.py', 'daily.py')}
+    for name in ('detail_bundles.py', 'chips/handoff.py'):
+        files[name] = digest((root.parent / name).read_bytes().replace(b'\r\n', b'\n'))
     return {'sha256': digest(encoded(files)), 'files': files, 'original_v3_sha256': ORIGINAL_V3_SHA256,
             'parameter_sha256': PARAMETER_SHA256, 'contract_sha256': CONTRACT_SHA256}
 
@@ -61,15 +64,20 @@ class Storage:
 
     def get(self, key, *, max_bytes=MAX_FRAME_BYTES, max_decoded_bytes=MAX_FRAME_DECODED, source=False):
         from botocore.exceptions import ClientError
-        if source:
-            with self.lock:
-                self.source_reads += 1
-        try:
-            response = self.s3.get_object(Bucket=self.bucket, Key=key)
-        except ClientError as exc:
-            if exc.response['Error']['Code'] in ('NoSuchKey', '404'):
-                return None, None, None
-            raise
+        for attempt in range(2):
+            if source:
+                with self.lock:
+                    self.source_reads += 1
+            try:
+                response = self.s3.get_object(Bucket=self.bucket, Key=key)
+                break
+            except ClientError as exc:
+                error = exc.response['Error']['Code']
+                if error in ('NoSuchKey', '404'):
+                    return None, None, None
+                if attempt or error not in ('SlowDown', 'InternalError', 'ServiceUnavailable', 'RequestTimeout'):
+                    raise
+                time.sleep(0.5)
         body = response['Body']
         try:
             raw = body.read(max_bytes + 1)
@@ -82,6 +90,8 @@ class Storage:
                     raise RuntimeError('SOURCE_TRANSFER_BUDGET_EXCEEDED')
         if len(raw) > max_bytes:
             raise ValueError('SOURCE_OBJECT_ENCODED_BOUND')
+        if len(raw) != response.get('ContentLength', len(raw)):
+            raise RuntimeError('SOURCE_STORAGE_INCOMPLETE_READ')
         if raw[:2] == b'\x1f\x8b':
             with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
                 raw = stream.read(max_decoded_bytes + 1)
@@ -95,6 +105,8 @@ class Storage:
                 'ContentType': 'application/json; charset=utf-8', 'CacheControl': 'no-store, private',
                 'ServerSideEncryption': 'AES256'}
         if compressed:
+            if '/bundle-' in key and (len(raw) > MAX_BUNDLE_DECODED or len(args['Body']) > MAX_BUNDLE_BYTES):
+                raise ValueError('DETAIL_BUNDLE_EXCEEDS_READER_BOUND')
             args['ContentEncoding'] = 'gzip'
         if match:
             args['IfMatch'] = match
@@ -104,18 +116,27 @@ class Storage:
 
     def put_immutable(self, key, value):
         from botocore.exceptions import ClientError
-        try:
-            return self.put(key, value, new=True, compressed=True)
-        except ClientError as exc:
-            if exc.response['Error']['Code'] not in ('PreconditionFailed', 'ConditionalRequestConflict'):
-                raise
-            existing, etag, _ = self.get(key, max_bytes=6 * 1024 * 1024, max_decoded_bytes=16 * 1024 * 1024)
-            if existing != value:
-                raise RuntimeError('IMMUTABLE_TREND_RESULT_CONFLICT') from exc
-            return etag
+        for attempt in range(2):
+            try:
+                return self.put(key, value, new=True, compressed=True)
+            except ClientError as exc:
+                code = exc.response['Error']['Code']
+                if code not in ('PreconditionFailed', '412', 'ConditionalRequestConflict', 'InternalError'):
+                    raise
+                # A server error may follow a successful write. Verify the
+                # exact key first, then allow one conditional create if absent.
+                limit = MAX_BUNDLE_BYTES if '/bundle-' in key else 6 * 1024 * 1024
+                existing, etag, _ = self.get(key, max_bytes=limit, max_decoded_bytes=MAX_BUNDLE_DECODED)
+                if code == 'InternalError' and existing is None:
+                    if attempt:
+                        raise
+                    continue
+                if existing != value:
+                    raise RuntimeError('IMMUTABLE_TREND_RESULT_CONFLICT') from exc
+                return etag
 
 
-def validate_source(manifest, screening):
+def validate_manifest(manifest):
     if not isinstance(manifest, dict) or manifest.get('schema') != 'stock.chips.market.manifest.v1':
         raise ValueError('SOURCE_MANIFEST_SCHEMA')
     dataset = manifest.get('dataset_id')
@@ -126,6 +147,14 @@ def validate_source(manifest, screening):
     count = manifest.get('universe_total')
     if type(count) is not int or not 1 <= count <= MAX_SOURCE_ROWS or manifest.get('scanned_count') != count:
         raise ValueError('SOURCE_UNIVERSE_INCOMPLETE')
+    if 'screening_sha256' in manifest and (not isinstance(manifest['screening_sha256'], str)
+            or not re.fullmatch('[a-f0-9]{64}', manifest['screening_sha256'])):
+        raise ValueError('SOURCE_SCREEN_DIGEST_INVALID')
+    return dataset, as_of, count
+
+
+def validate_source(manifest, screening):
+    dataset, as_of, count = validate_manifest(manifest)
     if (not isinstance(screening, dict) or screening.get('schema') != 'stock.chips.market.screen.v1'
             or screening.get('dataset_id') != dataset or screening.get('as_of') != as_of):
         raise ValueError('SOURCE_SCREEN_IDENTITY')
@@ -145,7 +174,34 @@ def validate_source(manifest, screening):
     return sorted(stocks, key=lambda value: value['code'])
 
 
-def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
+def read_stocks(store, manifest):
+    dataset, _, _ = validate_manifest(manifest)
+    screen, _, sha = store.get(SOURCE_PREFIX + dataset + '/screening.json',
+                               max_bytes=6 * 1024 * 1024, max_decoded_bytes=64 * 1024 * 1024)
+    if 'screening_sha256' in manifest and manifest['screening_sha256'] != sha:
+        raise ValueError('SOURCE_SCREEN_DIGEST_MISMATCH')
+    return validate_source(manifest, screen), sha
+
+
+def stock_inputs(store, current, source, manifest_sha, identity, schema):
+    """Skip the immutable screen only for an exact, digest-bound publication."""
+    dataset, day, count = validate_manifest(source)
+    screen_sha = source.get('screening_sha256')
+    stocks = None
+    if screen_sha is None:  # Legacy publications have no manifest-bound digest.
+        stocks, screen_sha = read_stocks(store, source)
+    same = (current is not None and current.get('schema') == schema
+            and current.get('as_of') == day and current.get('source_dataset_id') == dataset
+            and current.get('stock_total', current.get('universe_total')) == count
+            and current.get('execution_identity') == identity
+            and current.get('source_manifest_sha256') == manifest_sha
+            and current.get('source_screening_sha256') == screen_sha)
+    if not same and stocks is None:
+        stocks, screen_sha = read_stocks(store, source)
+    return stocks, screen_sha, same
+
+
+def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_chips_dir=None):
     if type(max_seconds) is not int or not 120 <= max_seconds <= 900 or type(workers) is not int or not 1 <= workers <= 16:
         raise ValueError('BOUNDED_RUNTIME_AND_WORKERS_REQUIRED')
     requested = as_of or latest_completed_session()
@@ -163,7 +219,7 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
                            match=lease_etag, new=lease_etag is None)
     current, current_etag = None, None
     manifest, source_dataset, dataset = None, None, None
-    scanned, total, output_rows, input_hashes = 0, 0, [], []
+    scanned, total = 0, 0
 
     def owned():
         value, _, _ = store.get(lease_key)
@@ -190,36 +246,41 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
         if manifest.get('as_of') != requested:
             raise ValueError('SOURCE_DATE_DIFFERS_FROM_REQUESTED_SESSION')
         source_dataset = manifest.get('active_slot')
-        if not isinstance(source_dataset, str) or not re.fullmatch(r'[a-f0-9]{16}', source_dataset):
-            raise ValueError('SOURCE_SLOT_IDENTITY')
-        screening, _, screen_sha = store.get(SOURCE_PREFIX + source_dataset + '/screening.json',
-                                             max_bytes=6 * 1024 * 1024, max_decoded_bytes=64 * 1024 * 1024)
-        stocks = validate_source(manifest, screening)
-        total = len(stocks)
         identity = implementation_identity()
+        stocks, screen_sha, same = stock_inputs(
+            store, current, manifest, manifest_sha, identity, 'stock.trend-volume.daily.manifest.v1')
+        total = manifest['universe_total']
         dataset = digest(encoded({'source_manifest_sha256': manifest_sha, 'source_screening_sha256': screen_sha,
                                   'source_dataset_id': source_dataset, 'as_of': requested,
                                   'execution_identity': identity['sha256']}))[:16]
-        if current and current.get('dataset_id') == dataset and current.get('source_dataset_id') == source_dataset:
+        if same:
+            if current.get('dataset_id') != dataset or current.get('universe_total') != total:
+                raise ValueError('TREND_PUBLICATION_IDENTITY_CONFLICT')
             scanned = total
             status('COMMITTED', '最新已发布行情批次已完成筛选，规则与输入未变。')
             return {'outcome': 'ALREADY_COMMITTED', 'as_of': requested, 'dataset_id': dataset,
                     'source_dataset_id': source_dataset, 'universe_total': total, 'source_reads': 0}
         status('RUNNING', '正在按冻结V3筛选最新已发布行情。')
 
-        def calculate(stock):
+        local = local_frames(local_chips_dir, manifest) if local_chips_dir else None
+
+        def calculate(stock, _prior):
             code, name = stock['code'], stock['name']
             source_key = SOURCE_PREFIX + source_dataset + '/' + code + '.json'
             try:
-                value, _, source_sha = store.get(source_key, source=True)
+                cached = local(code) if local else None
+                if cached is not None:
+                    value, source_sha = cached
+                else:
+                    value, _, source_sha = store.get(source_key, source=True)
                 if value is None:
                     detail = unknown_detail(code=code, name=name, as_of=requested, dataset_id=dataset,
                                             source_dataset_id=source_dataset, reason='SOURCE_FRAME_MISSING')
                 else:
                     detail = classify_frame(value, code=code, name=name, as_of=requested, dataset_id=dataset,
                                             source_dataset_id=source_dataset, source_sha256=source_sha)
-            except RuntimeError:
-                raise
+            except (TimeoutError, ConnectionError) as exc:
+                raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_RETRY_WITHOUT_FREEZING_UNKNOWN') from exc
             except (ValueError, UnicodeError, OSError, EOFError) as exc:
                 source_sha = None
                 detail = unknown_detail(code=code, name=name, as_of=requested, dataset_id=dataset,
@@ -228,43 +289,21 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print):
                 from botocore.exceptions import BotoCoreError, ClientError
                 if not isinstance(exc, (BotoCoreError, ClientError)):
                     raise
-                source_sha = None
-                detail = unknown_detail(code=code, name=name, as_of=requested, dataset_id=dataset,
-                                        source_dataset_id=source_dataset, reason='SOURCE_OBJECT_READ_FAILED')
-            store.put_immutable(PREFIX + dataset + '/' + code + '.json', detail)
-            return detail['row'], {'code': code, 'source_key': source_key, 'source_sha256': source_sha,
-                                   'result_sha256': digest(encoded(detail))}
+                raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_RETRY_WITHOUT_FREEZING_UNKNOWN') from exc
+            return detail, {'code': code, 'source_key': source_key, 'source_sha256': source_sha,
+                            'result_sha256': digest(encoded(detail))}
 
-        iterator = iter(stocks)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            active = {}
+        def report(count):
+            nonlocal scanned
+            scanned = count
+            status('RUNNING', '正在按冻结V3筛选最新已发布行情。')
+            if progress:
+                progress(json.dumps({'state': 'RUNNING', 'as_of': requested, 'scanned': scanned, 'total': total}), flush=True)
 
-            def fill():
-                while len(active) < workers and time.monotonic() < deadline - 75:
-                    try:
-                        stock = next(iterator)
-                    except StopIteration:
-                        break
-                    active[pool.submit(calculate, stock)] = stock['code']
-
-            fill()
-            saved_at = time.monotonic()
-            while active:
-                finished, _ = concurrent.futures.wait(active, timeout=10, return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in finished:
-                    active.pop(future)
-                    row, audit = future.result()
-                    output_rows.append(row)
-                    input_hashes.append(audit)
-                    scanned += 1
-                if scanned >= 20 and all('SOURCE_OBJECT_READ_FAILED' in row['reasons'] for row in output_rows):
-                    raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_STOPPED')
-                if (finished and scanned % 100 < workers) or time.monotonic() - saved_at >= 30:
-                    status('RUNNING', '正在按冻结V3筛选最新已发布行情。')
-                    if progress:
-                        progress(json.dumps({'state': 'RUNNING', 'as_of': requested, 'scanned': scanned, 'total': total}), flush=True)
-                    saved_at = time.monotonic()
-                fill()
+        output_rows, input_hashes = publish_bundles(
+            store, PREFIX, dataset, stocks, calculate, workers=workers, deadline=deadline - 75,
+            progress=report)
+        scanned = len(output_rows)
         if scanned != total:
             status('FAILED', '本轮未在时限内完成全名单，未发布部分结果；保留上次完整批次。')
             return {'outcome': 'INCOMPLETE', 'as_of': requested, 'dataset_id': dataset, 'scanned': scanned, 'total': total}
@@ -340,12 +379,14 @@ def main():
     parser.add_argument('--max-seconds', type=int, default=900)
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--max-source-mib', type=int, default=1024)
+    parser.add_argument('--local-chips-dir', type=Path)
     parser.add_argument('--receipt', type=Path)
     args = parser.parse_args()
     if not 32 <= args.max_source_mib <= 2048:
         parser.error('max-source-mib must be 32..2048')
     store = Storage(args.bucket, args.region, args.profile, args.max_source_mib * 1024 * 1024)
-    result = run(store, as_of=args.as_of, max_seconds=args.max_seconds, workers=args.workers)
+    result = run(store, as_of=args.as_of, max_seconds=args.max_seconds, workers=args.workers,
+                 local_chips_dir=args.local_chips_dir)
     if args.receipt:
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         args.receipt.write_bytes(encoded(result))

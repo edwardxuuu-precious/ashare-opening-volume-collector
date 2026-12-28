@@ -20,6 +20,7 @@ CHIP_WORKFLOW = "chips.yml"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 STATE_KEY = "collector/dispatcher-state.json"
 BACKOFF_MINUTES = (5, 15, 30)
+CATCHUP_FAILURE_LIMIT = 5
 ACTIVE_STATUSES = ("in_progress", "queued", "waiting", "pending", "requested")
 # This Lambda ships without the collector package. Keep the rollout boundary
 # aligned with scripts.reconciliation.PRICE_REQUIRED_FROM (contract-tested).
@@ -82,7 +83,32 @@ def six_month_start(today):
     return date(year, month, min(current.day, calendar.monthrange(year, month)[1])).isoformat()
 
 
-def choose_work(status, phase, now):
+def backlog(target):
+    # Count only durable gaps. Attempt timestamps advance even on an empty run.
+    return {key: target[key] for key in ("unprocessedCount", "pendingCount", "priceMissing")
+            if type(target.get(key)) is int and target[key] >= 0}
+
+
+def made_progress(record, current):
+    before = record.get("backlog")
+    return (isinstance(before, dict) and before.keys() == current.keys() and
+            before != current and all(current[k] <= before[k] for k in current))
+
+
+def catchup_blocked(record, target):
+    return (count(record.get("failures")) >= CATCHUP_FAILURE_LIMIT and
+            not made_progress(record, backlog(target)))
+
+
+def status_targets(status):
+    targets = dict(status.get("targets") or {})
+    current_day = status.get("targetDate") or status.get("latestDate")
+    if current_day:
+        targets.setdefault(current_day, status)
+    return targets
+
+
+def choose_work(status, phase, now, attempts=None):
     """Return one bounded target, or the reason why a dispatch is not due."""
     if phase not in ("opening", "close", "catchup", "watchdog"):
         raise ValueError("Unknown schedule phase")
@@ -101,10 +127,7 @@ def choose_work(status, phase, now):
         return None, "calendar_expired"
     if any(not isinstance(day, str) or datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day for day in dates):
         raise ValueError("Invalid trading calendar")
-    targets = dict(status.get("targets") or {})
-    current_day = status.get("targetDate") or status.get("latestDate")
-    if current_day:
-        targets.setdefault(current_day, status)
+    targets = status_targets(status)
     is_trading = today in dates
     if phase in ("opening", "close") and not is_trading:
         return None, "non_trading_day"
@@ -169,6 +192,11 @@ def choose_work(status, phase, now):
                       ((retry_at := instant(targets.get(day, {}).get("nextRetryAt"))) and now < retry_at)]
         if not candidates:
             return None, "source_retry_not_due"
+        if attempts:
+            candidates = [day for day in candidates if not catchup_blocked(
+                attempts.get("catchup:" + day, {}), targets.get(day, {}))]
+            if not candidates:
+                return None, "catchup_failure_limit"
         # A latest-day provider hole must not consume every run forever. Rotate
         # due targets by their last real attempt; missing attempts come first,
         # with the newest date breaking ties in the already-sorted candidates.
@@ -234,7 +262,7 @@ def read_document(s3, bucket, key, optional=False):
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
     except Exception as exc:
-        if optional and getattr(exc, "response", {}).get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+        if optional and (getattr(exc, "response", None) or {}).get("Error", {}).get("Code") in ("NoSuchKey", "404"):
             return {}, None
         raise
     with response["Body"] as stream:
@@ -272,10 +300,14 @@ def read_ledger(s3, bucket):
 
 
 def trim_ledger(ledger, now):
-    threshold = (now.astimezone(SHANGHAI).date() - timedelta(days=14)).isoformat()
+    today = now.astimezone(SHANGHAI).date()
+    threshold = (today - timedelta(days=14)).isoformat()
+    start = six_month_start(today.isoformat())
     ledger.update(version=2, updatedAt=iso(now))
     ledger["attempts"] = {key: value for key, value in ledger.get("attempts", {}).items()
-                          if str(value.get("lastDispatchAt", ""))[:10] >= threshold}
+                          if str(value.get("lastDispatchAt", ""))[:10] >= threshold or
+                          (key.startswith("catchup:") and start <= key[8:] <= today.isoformat()
+                           and count(value.get("failures")) >= CATCHUP_FAILURE_LIMIT)}
 
 
 class GitHub:
@@ -365,8 +397,14 @@ def dispatch_once(event, s3, bucket, github_factory, now):
         if expires > now.timestamp():
             return {"dispatched": False, "reason": "production_writer_active"}
     ledger, etag = read_ledger(s3, bucket)
-    key = work["phase"] + ":" + work["target_date"]
     attempts = ledger.setdefault("attempts", {})
+    if work["phase"] == "catchup":
+        # Only read the ledger for due work. Rotate past tripped dates before
+        # minting a token, including pre-upgrade records without a baseline.
+        work, reason = choose_work(status, phase, now, attempts)
+        if work is None:
+            return {"dispatched": False, "reason": reason}
+    key = work["phase"] + ":" + work["target_date"]
     record = attempts.setdefault(key, {})
     next_attempt = instant(record.get("nextAttemptAt"))
     if next_attempt and now < next_attempt:
@@ -374,17 +412,27 @@ def dispatch_once(event, s3, bucket, github_factory, now):
     github = github_factory()
     if github.active():
         return {"dispatched": False, "reason": "github_run_active"}
+    progressed = False
+    if work["phase"] == "catchup":
+        target = status_targets(status).get(work["target_date"], {})
+        current = backlog(target)
+        progressed = made_progress(record, current)
+        if progressed:
+            record["failures"] = 0
+        record["backlog"] = current
     if record.get("runId") and record.get("observedRunId") != record["runId"]:
         run = github.run(record["runId"])
         if run.get("status") != "completed":
             return {"dispatched": False, "reason": "github_run_not_completed"}
         record["observedRunId"] = record["runId"]
-        if run.get("conclusion") != "success":
+        if run.get("conclusion") != "success" and not progressed:
             record["failures"] = count(record.get("failures")) + 1
             delay = BACKOFF_MINUTES[min(record["failures"] - 1, 2)]
             completed = instant(run.get("updated_at")) or now
             record["nextAttemptAt"] = iso(completed + timedelta(minutes=delay))
             etag = save_state(s3, bucket, ledger, etag)
+            if work["phase"] == "catchup" and record["failures"] >= CATCHUP_FAILURE_LIMIT:
+                return {"dispatched": False, "reason": "catchup_failure_limit"}
             if now < instant(record["nextAttemptAt"]):
                 return {"dispatched": False, "reason": "failed_run_backoff", "nextAttemptAt": record["nextAttemptAt"]}
         else:
@@ -423,7 +471,33 @@ def dispatch_chips_once(event, s3, bucket, github_factory, now):
     if key in attempts:
         return {"dispatched": False, "reason": "chip_slot_already_claimed",
                 "as_of": work["as_of"], "auto_slot": work["auto_slot"]}
-    github = github_factory()
+    # The dispatcher cannot read chip data. On healthy days leave the two
+    # late checks to native cron; only the guard can decide publication,
+    # checkpoint and repair eligibility. Keep the watchdog for failed or
+    # uncertain primaries and incomplete collection.
+    day = work["as_of"]
+    primary = attempts.get("chips:" + day + ":primary", {})
+    target = status_targets(status).get(day, {})
+    github = None
+    if (work["auto_slot"] != "primary" and target_complete(target, day)
+            and primary.get("state") == "submitted" and primary.get("as_of") == day
+            and primary.get("auto_slot") == "primary" and primary.get("runId")):
+        if primary.get("successfulRunId") != primary["runId"]:
+            github = github_factory()
+            try:
+                run = github.run(primary["runId"])
+            except (OSError, RuntimeError):
+                # A missing observation cannot prove success. The independent
+                # live-run check and conditional slot claim below still apply.
+                run = {}
+            if run.get("status") == "completed" and run.get("conclusion") == "success":
+                # Remember one observation instead of polling GitHub every five minutes.
+                primary["successfulRunId"] = primary["runId"]
+                save_state(s3, bucket, ledger, etag)
+        if primary.get("successfulRunId") == primary["runId"]:
+            return {"dispatched": False, "reason": "chip_native_catchup",
+                    "as_of": day, "auto_slot": work["auto_slot"]}
+    github = github or github_factory()
     if github.active(CHIP_WORKFLOW):
         return {"dispatched": False, "reason": "chip_run_active"}
     record = {"lastDispatchAt": iso(now), "state": "claimed", "automatic_origin": "aws-watchdog",

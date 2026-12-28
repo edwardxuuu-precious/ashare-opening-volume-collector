@@ -1,10 +1,7 @@
 name: Latest saved-session trend volume screen
 on:
   workflow_dispatch:
-  workflow_run:
-    workflows: [Daily whole-market chip estimates]
-    types: [completed]
-    branches: [main]
+  workflow_call:
   schedule:
     - cron: '40 13,18 * * 1-5'
 permissions:
@@ -19,7 +16,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
       (vars.DISABLE_TREND_VOLUME_UPDATE != 'true' &&
       (github.event_name == 'schedule' ||
-      (github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == 'edwardxuuu-precious/ashare-opening-volume-collector'))))
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -2,6 +2,9 @@
 from copy import deepcopy
 import gzip
 import io
+from pathlib import Path
+import tempfile
+from backend.chips.handoff import save_frame, seal_frames
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +13,7 @@ from test_concentration import DATASET
 from backend.chips import concentration_publication as publication
 from backend.chips import concentration_two as engine
 from backend.chips import concentration_two_runner as runner
+from tooling import chip_followup_guard as guard
 
 
 class PublicationStore(Store):
@@ -42,6 +46,58 @@ def complete(store):
 
 
 class CompletePublication(unittest.TestCase):
+    def test_only_manifest_verified_local_chips_replace_s3_frame_reads(self):
+        storage = publication.PublicationStorage.__new__(publication.PublicationStorage)
+        storage.deadline = None
+        fixture = PublicationStore()
+        source = fixture.get(runner.MANIFEST)
+        key = f'data/chips/daily/{DATASET}/999990.json'
+        frame = fixture.get(key)
+        with tempfile.TemporaryDirectory() as root, patch.object(publication.Storage, 'get', return_value='S3') as read:
+            hashes = {'999990': save_frame(root, frame)}
+            source['frame_index_sha256'] = seal_frames(root, DATASET, hashes)
+            storage.use_frames(root, source)
+            self.assertEqual(storage.get(key), frame)
+            read.assert_not_called()
+            for other in (key.replace(DATASET, 'f'*16), runner.MANIFEST, key.replace('999990', 'screening')):
+                self.assertEqual(storage.get(other), 'S3')
+            (Path(root) / DATASET / '999990.json').write_bytes(b'{}')
+            self.assertEqual(storage.get(key), 'S3')
+            read.assert_called_with(key)
+
+    def test_skipped_guard_reads_only_the_pointer_and_catches_up_missing_or_older_publications(self):
+        store = PublicationStore()
+        complete(store)
+        source = store.objects[runner.MANIFEST]
+        pointer = publication.complete_publication(store, source)
+        result = {'should_run': 'false', 'as_of': source['as_of'], 'reason': 'TODAY_ALREADY_PUBLISHED'}
+        reads = []
+        def fetch(key):
+            reads.append(key)
+            return pointer
+        self.assertFalse(guard.concentration_due(result, source, fetch))
+        self.assertEqual(reads, [publication.PUBLICATION])
+        self.assertTrue(guard.concentration_due(result, source, lambda _: None))
+        newer = PublicationStore('1'*16, '2026-10-30T12:00:00Z').objects[runner.MANIFEST]
+        self.assertTrue(guard.concentration_due(result, newer, fetch))
+        self.assertFalse(publication.catchup_due(dict(newer, generated_at='2026-10-30T09:00:00Z'), pointer))
+        with self.assertRaisesRegex(ValueError, 'SAME_DATASET_CONFLICT'):
+            guard.concentration_due(result, dict(source, extra='changed'), fetch)
+        with self.assertRaisesRegex(ValueError, 'BINDING_CONFLICT'):
+            publication.catchup_due(source, dict(pointer, payload_key='wrong'))
+        self.assertEqual(store.publication_writes, 0)
+
+    def test_metadata_and_immutable_writes_preserve_timeout_with_null_sdk_response(self):
+        from botocore.exceptions import ReadTimeoutError
+        from unittest.mock import Mock
+        store = publication.PublicationStorage.__new__(publication.PublicationStorage)
+        store.bucket, store.deadline, store.s3 = 'offline', None, Mock()
+        store.s3.get_object.side_effect = store.s3.put_object.side_effect = ReadTimeoutError(endpoint_url='offline')
+        for operation in (store.get_publication, lambda: store.get(runner.MANIFEST),
+                          lambda: store.create('fixture', {})):
+            with self.assertRaises(ReadTimeoutError):
+                operation()
+
     def test_storage_uses_etag_conditions_and_reads_the_committed_pointer(self):
         value = {'schema': 'INVENTED'}
         class S3:
@@ -75,6 +131,34 @@ class CompletePublication(unittest.TestCase):
         self.assertEqual(pointer['payload_sha256'], runner.digest(store.objects[pointer['payload_key']]))
         publication.run_and_publish(store, workers=1, publish=True, progress=lambda _: None)
         self.assertEqual(store.publication_writes, 1)
+
+    def test_pre_shard_final_can_repair_pointer_only_with_a_verified_legacy_fingerprint(self):
+        store = PublicationStore()
+        previous = {**runner.source_closure(),
+                    'history.py': 'b89a656eb411e8ed93a573db4425d28537a48209d2041071b21e2e2d081b8954',
+                    'concentration_runner.py': 'dd8a91b161b6ceb2f7639e8ccd5be0a249528d0d940a33b5e173d7f94feceb68',
+                    'concentration_two_runner.py': '760b50075e26651eaf5c1024521f6c467b31ff1ed06ef76e76705575712d7d03'}
+        with patch.object(runner, 'source_closure', return_value=previous):
+            sealed = complete(store)
+        original = store.get(sealed['final_key'])
+        with patch.object(engine.EndpointSource, 'point', side_effect=AssertionError('No endpoint replay')):
+            result = publication.run_and_publish(store, workers=1, publish=True)
+        self.assertEqual(result['outcome'], 'ALREADY_PRESENT')
+        self.assertEqual(store.get(sealed['final_key']), original)
+        self.assertEqual(result['input_fingerprint'], sealed['input_fingerprint'])
+        self.assertEqual(store.get(publication.PUBLICATION)['input_fingerprint'], sealed['input_fingerprint'])
+        store.objects[sealed['final_key']]['input_fingerprint'] = 'f' * 64
+        with self.assertRaisesRegex(ValueError, 'CONFLICT'):
+            publication.run_and_publish(store, workers=1, publish=True)
+        with self.assertRaises(ValueError):
+            publication.publish_complete(store, store.get(runner.MANIFEST), expected_input_fingerprint='f'*64)
+        self.assertEqual(store.publication_writes, 1)
+        store = PublicationStore()
+        store.objects[runner.MANIFEST]['frame_index_sha256'] = '1'*64
+        with patch.object(runner, 'source_closure', return_value=previous):
+            complete(store)
+        with self.assertRaisesRegex(ValueError, 'CONFLICT'):
+            publication.run_and_publish(store, workers=1, publish=True)
 
     def test_incomplete_new_scan_leaves_the_complete_previous_result(self):
         store = PublicationStore()

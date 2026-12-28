@@ -188,6 +188,26 @@ class PublisherReceiptsTests(unittest.TestCase):
         self.assertTrue(self.publisher().save_checkpoint())
         self.assertEqual(self.client.writes, ['collector/checkpoint.tar.gz'])
 
+    def test_incomplete_refresh_uses_exact_members_and_never_matches_missing_receipt_digest(self):
+        self.write('daily-state.json', {'pending': []})
+        self.assertTrue(self.publisher().save_checkpoint())
+        valid = {'targets': {self.day: {'summary': {}}}}
+        for index, (report, cache) in enumerate((
+                (None, valid), ({'dates': []}, None), ({}, valid), ({'dates': []}, {}),
+                ({'dates': []}, {'targets': {self.day: {'summary': None}}}),
+                ({'dates': []}, {'targets': []}), ({'dates': None}, valid))):
+            with self.subTest(index=index):
+                for name, value in [('run-status.json', report), ('refresh-state.json', cache)]:
+                    if value is None:
+                        (self.out / name).unlink(missing_ok=True)
+                    else:
+                        self.write(name, value)
+                self.write('daily-state.json', {'revision': index})
+                pub = self.publisher()
+                self.assertTrue(pub.save_checkpoint(refresh=True))
+                self.assertNotIn('refreshDigest', pub.state.receipts['collector/checkpoint.tar.gz'])
+                self.assertFalse(self.publisher().save_checkpoint(refresh=True))
+
     def test_failed_archive_upload_has_no_receipt(self):
         self.write('daily-state.json', {'pending': []})
         self.client.fail = 'collector/checkpoint.tar.gz'

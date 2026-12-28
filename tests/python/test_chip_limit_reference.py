@@ -2,6 +2,7 @@
 import base64,copy,hashlib,json,time,unittest
 from decimal import Decimal as D
 from unittest.mock import patch
+from backend.chips.model_shards import shard_key
 from backend.chips.limit_reference import prepared,matched,closing_pool,corroborate_quantity,archived_corroboration
 from backend.chips.calendar import last_ten
 from backend.chips.screen import prefilter
@@ -127,7 +128,7 @@ class LimitReference(unittest.TestCase):
             self.assertEqual(run(store,as_of=DAYS[-1],max_minutes=2,workers=1)['screen_counts']['UNKNOWN'],1)
         # A legacy publication lacks the terminal-operation marker and enters repair.
         store.data['data/chips/daily/manifest.json'].pop('operational_complete')
-        key='collector/chips/model/'+STOCK['code']+'.json'
+        key=shard_key(STOCK['code'])
         del store.data[key];del store.version[key]
         with patch('backend.chips.runner.Source',FakeSource):
             self.assertEqual(run(store,as_of=DAYS[-1],max_minutes=2,workers=1)['screen_counts']['PASS'],1)
@@ -179,7 +180,7 @@ class LimitReference(unittest.TestCase):
                     state=store.data['collector/chips/state.json'];prior=state['dataset_id']
                     # Model a legacy row excluded only by its absolute price.
                     store.data[f'data/chips/daily/{prior}/'+STOCK['code']+'.json']['screening_row']['prefilter_status']='FAIL'
-                    model_key='collector/chips/model/'+STOCK['code']+'.json'
+                    model_key=shard_key(STOCK['code'])
                     del store.data[model_key];del store.version[model_key]
                     store.data['collector/chips/lease.json']={'owner':'INVENTED_TEST','expires':time.time()+600}
                     reads=[];original_get=store.get

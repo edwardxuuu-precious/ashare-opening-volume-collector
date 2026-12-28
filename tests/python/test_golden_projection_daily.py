@@ -1,8 +1,11 @@
 import _bootstrap
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from backend.detail_bundles import bundle_name
 from backend.golden_projection import daily
 from test_trend_volume_daily import FakeStore, AS_OF
 
@@ -18,6 +21,39 @@ class ProjectionDailyTests(unittest.TestCase):
     def run_daily(self, store, **kwargs):
         return daily.run(store, as_of=AS_OF, max_seconds=120, workers=2, progress=None,
                          index_source_factory=UnavailableIndexSource, **kwargs)
+
+    def test_same_chip_digest_skips_screen_and_stocks_but_allows_real_index_recovery(self):
+        from test_golden_projection_indices import FictionalIndices
+        store = FakeStore()
+        screen_key = store.bind_screen()
+        initial = self.run_daily(store)
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            repeat = self.run_daily(store)
+        self.assertEqual(repeat['outcome'], 'ALREADY_COMMITTED')
+        self.assertEqual([call.args[0] for call in reads.call_args_list
+                          if call.args[0].startswith(daily.SOURCE_PREFIX)], [daily.SOURCE_MANIFEST])
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            recovered = daily.run(store, as_of=AS_OF, max_seconds=120, progress=None,
+                                  index_source_factory=lambda: FictionalIndices([], ()))
+        self.assertEqual(recovered['outcome'], 'COMMITTED')
+        self.assertNotEqual(recovered['index_source_dataset_id'], initial['index_source_dataset_id'])
+        self.assertNotEqual(recovered['dataset_id'], initial['dataset_id'])
+        self.assertEqual([call.args[0] for call in reads.call_args_list].count(screen_key), 1)
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            repeat = self.run_daily(store)
+        self.assertEqual(repeat['outcome'], 'ALREADY_COMMITTED')
+        self.assertNotIn(screen_key, [call.args[0] for call in reads.call_args_list])
+        self.assertEqual(repeat['index_source_attempts'], 0)
+
+    def test_corrupt_index_binding_cannot_satisfy_metadata_shortcut(self):
+        store = FakeStore()
+        store.bind_screen()
+        self.run_daily(store)
+        current = store.values[daily.PREFIX + 'manifest.json']
+        for field in ('dataset_id', 'index_source_dataset_id', 'index_symbols', 'index_total'):
+            with self.subTest(field=field), patch.dict(current, {field: None}):
+                with self.assertRaisesRegex(ValueError, 'PROJECTION_PUBLICATION_IDENTITY_CONFLICT'):
+                    self.run_daily(store)
 
     def test_complete_universe_published_and_same_input_is_idempotent(self):
         store = FakeStore()
@@ -37,8 +73,98 @@ class ProjectionDailyTests(unittest.TestCase):
         self.assertEqual(repeat['new_market_source_requests'], 0)
         self.assertEqual(store.values[daily.PREFIX + 'status.json']['dataset_id'], result['dataset_id'])
         latest_index = store.writes.index(daily.PREFIX + 'manifest.json')
-        self.assertTrue(all(store.writes.index(daily.PREFIX + result['dataset_id'] + '/' + row['code'] + '.json') < latest_index for row in screen['rows']))
+        prefix = daily.PREFIX + result['dataset_id'] + '/'
+        for row in screen['rows']:
+            self.assertLess(store.writes.index(prefix + bundle_name(row['code'])), latest_index)
+            self.assertEqual(store.detail(daily.PREFIX, result['dataset_id'], row['code'])['row'], row)
+            self.assertNotIn(prefix + row['code'] + '.json', store.values)
         self.assertGreater(len(store.writes), writes)
+
+    def test_verified_local_chip_handoff_preserves_each_input_digest(self):
+        store = FakeStore(('selected', 'watching'))
+        with TemporaryDirectory() as folder:
+            store.handoff(Path(folder))
+            with patch.object(store, 'get', wraps=store.get) as reads:
+                result = self.run_daily(store, local_chips_dir=Path(folder))
+        self.assertEqual(result['outcome'], 'COMMITTED')
+        self.assertFalse(any(call.args[0].startswith(daily.SOURCE_PREFIX)
+                             and call.kwargs.get('source') for call in reads.call_args_list))
+        for audit in result['input_and_result_identities'][:2]:
+            self.assertEqual(audit['source_sha256'], daily.digest(daily.encoded(store.values[audit['source_key']])))
+
+    def with_previous(self, legacy=False):
+        prior = FakeStore(('selected', 'watching'))
+        for value in prior.values.values():
+            value['as_of'] = '2026-10-27'
+            if 'history' in value:
+                value['history'].pop()
+        with patch.object(daily, 'now', return_value='2026-10-27T08:00:00+00:00'):
+            published = daily.run(prior, as_of='2026-10-27', max_seconds=120, workers=2, progress=None,
+                                  index_source_factory=UnavailableIndexSource)
+        store = FakeStore(('selected', 'watching'))
+        current = prior.values[daily.PREFIX + 'manifest.json']
+        prefix = daily.PREFIX + published['dataset_id'] + '/'
+        if legacy:
+            current['execution_identity']['files'].pop('detail_bundles.py')
+            for audit in published['input_and_result_identities']:
+                code = audit['code']
+                store.seed(prefix + code + '.json', prior.detail(daily.PREFIX, published['dataset_id'], code))
+        else:
+            for key, value in prior.values.items():
+                if key.startswith(prefix + 'bundle-'):
+                    store.seed(key, value)
+        store.seed(daily.PREFIX + 'manifest.json', current)
+        return store, prefix, published
+
+    def test_previous_projection_reads_each_shard_once_or_legacy_per_stock_with_same_hashes(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                store, prefix, previous = self.with_previous(legacy)
+                with patch.object(store, 'get', wraps=store.get) as reads:
+                    result = self.run_daily(store)
+                expected = {audit['code']: audit['result_sha256'] for audit in previous['input_and_result_identities']}
+                self.assertEqual({audit['code']: audit['previous_result_sha256']
+                                  for audit in result['input_and_result_identities']}, expected)
+                self.assertCountEqual([call.args[0] for call in reads.call_args_list if call.args[0].startswith(prefix)],
+                                      {prefix + (code + '.json' if legacy else bundle_name(code)) for code in expected})
+                self.assertEqual(set(expected), {'sh000001', 'sz399006', '000001', '000002'})
+
+    def test_missing_bundle_member_stays_unknown_and_wrong_generation_cannot_be_published(self):
+        store, prefix, previous = self.with_previous()
+        key = prefix + bundle_name('000001')
+        removed = store.values[key]['details'].pop('000001')
+        store.seed(prefix + '000001.json', removed)
+        with patch.object(store, 'get', wraps=store.get) as reads:
+            result = self.run_daily(store)
+        self.assertNotIn(prefix + '000001.json', [call.args[0] for call in reads.call_args_list])
+        self.assertEqual(store.detail(daily.PREFIX, result['dataset_id'], '000001')['reason_code'],
+                         'PREVIOUS_PROJECTION_FRAME_MISSING')
+        for member in (False, True):
+            store, prefix, previous = self.with_previous()
+            bundle = store.values[prefix + bundle_name('000001')]
+            target = bundle['details']['000001'] if member else bundle
+            target['dataset_id'] = 'f' * 16
+            with self.assertRaisesRegex((RuntimeError, ValueError), 'PREVIOUS_PROJECTION'):
+                self.run_daily(store)
+            self.assertEqual(store.values[daily.PREFIX + 'manifest.json']['dataset_id'], previous['dataset_id'])
+
+    def test_previous_identity_and_date_are_required_for_both_reader_formats(self):
+        for legacy in (True, False):
+            for field in ('schema', 'dataset_id', 'as_of', 'code'):
+                with self.subTest(legacy=legacy, field=field):
+                    store, prefix, previous = self.with_previous(legacy)
+                    detail = (store.values[prefix + '000001.json'] if legacy else
+                              store.values[prefix + bundle_name('000001')]['details']['000001'])
+                    detail[field] = '2026-10-26' if field == 'as_of' else 'mismatch'
+                    with self.assertRaisesRegex(RuntimeError, 'PREVIOUS_PROJECTION_DETAIL_INVALID'):
+                        self.run_daily(store)
+                    self.assertEqual(store.values[daily.PREFIX+'manifest.json']['dataset_id'], previous['dataset_id'])
+        store, prefix, previous = self.with_previous(True)
+        prior = store.values[daily.PREFIX+'manifest.json']
+        current = dict(prior, as_of=AS_OF, previous_dataset_id=prior['dataset_id'])
+        store.seed(prefix+'manifest.json', dict(prior, schema='wrong'))
+        with self.assertRaisesRegex(ValueError, 'PREVIOUS_PROJECTION_PUBLICATION_INVALID'):
+            daily.previous_publication(store, current, AS_OF)
 
     def test_manifest_commit_failure_resumes_exact_immutable_results(self):
         store = FakeStore()
@@ -117,7 +243,8 @@ class ProjectionDailyTests(unittest.TestCase):
         store.get = get
         with self.assertRaisesRegex(RuntimeError, 'SOURCE_STORAGE_UNAVAILABLE'):
             self.run_daily(store)
-        self.assertFalse(any(key.startswith(daily.PREFIX) and key.endswith('/000002.json') for key in store.values))
+        self.assertFalse(any(key.startswith(daily.PREFIX) and key.endswith('/' + bundle_name('000002'))
+                             for key in store.values))
         self.assertEqual(self.run_daily(store)['outcome'], 'COMMITTED')
 
     def test_incomplete_batch_restarted_on_another_day_gets_new_availability(self):

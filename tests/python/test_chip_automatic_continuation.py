@@ -73,6 +73,77 @@ class AutomaticSlots(unittest.TestCase):
         self.assertEqual(result['automatic_slot'],'evening')
         self.assertNotIn('repair_key',result)
 
+    def test_one_repair_across_primary_collector_evening_and_overnight(self):
+        values={};client=MarkerClient()
+        def fetch(key):return values.get(key,client.objects.get(key))
+        def claim(key,value):
+            operation=g.claim_slot if key.startswith(g.AUTOMATIC_PREFIX) else g.claim_repair
+            return operation(client,'INVENTED',key,value)
+        primary=g.run_automatic_guard(fetch,'primary',DAY,clock=Clock(DAY+'T15:42:00'),claim=claim)
+        self.assertEqual(primary['should_run'],'true')
+        m=partial()
+        m.update(universe_total=5585,scanned_count=5585,model_ready_count=5576,
+                 execution_identity=runner.implementation_identity())
+        m['input_repair']['model_missing_count']=9
+        values.update({g.MANIFEST:m,g.COLLECTOR_STATUS:collector()})
+        self.assertEqual(g.run_guard(fetch,Clock(DAY+'T16:35:00'),claim=claim)['reason'],
+                         'TODAY_MODEL_INPUT_REPAIR_DUE')
+        m.update(dataset_id='c'*16,active_slot='c'*16,model_ready_count=5579,generated_at=DAY+'T16:50:00+08:00')
+        m['input_repair']['model_missing_count']=6
+        values[g.COLLECTOR_STATUS]=collector(publishedAt=DAY+'T18:00:00+08:00')
+        for slot,moment in (('evening',DAY+'T21:22:00'),('overnight','2026-10-27T02:22:00')):
+            for trigger in ('aws-watchdog','schedule'):
+                result=g.run_automatic_guard(fetch,slot,DAY,clock=Clock(moment),claim=claim,trigger=trigger)
+                self.assertEqual(result['reason'],'DAILY_MODEL_INPUT_REPAIR_ALREADY_ATTEMPTED')
+                self.assertEqual((result['should_run'],result['max_minutes']),('false','0'))
+        self.assertEqual(set(client.objects),{g.automatic_key(DAY,'primary'),g.repair_key(DAY)})
+        values[g.CHIP_STATUS]=paused()
+        resume=g.run_automatic_guard(fetch,'evening',DAY,clock=Clock(DAY+'T21:30:00'),claim=claim)
+        self.assertEqual(resume['reason'],'PAUSED_CHECKPOINT_CONTINUATION_DUE')
+
+    def test_current_missing_models_do_not_consume_slots_without_progress(self):
+        m=dict(partial(),execution_identity=runner.implementation_identity())
+        for slot,moment in (('primary',DAY+'T17:00:00'),('evening',DAY+'T21:22:00'),
+                            ('overnight','2026-10-27T02:22:00')):
+            for upstream in (None,collector(publishedAt=m['generated_at']),collector(targetDate='2026-10-23'),
+                             collector(dataComplete=False,priceDataComplete=False)):
+                values={g.MANIFEST:m,g.COLLECTOR_STATUS:upstream}
+                result=g.run_automatic_guard(values.get,slot,DAY,clock=Clock(moment))
+                self.assertEqual(result['should_run'],'false')
+        m['input_repair']['historical_gap_count']=1
+        fetch,reads=self.inputs(None,m=m)
+        result=g.run_automatic_guard(fetch,'evening',DAY,clock=Clock(DAY+'T21:30:00'))
+        self.assertEqual(result['reason'],'HISTORICAL_MODEL_INPUT_REQUIRED')
+        self.assertEqual(reads,[g.MANIFEST,g.LEASE,g.CHIP_STATUS])
+
+    def test_late_slot_can_claim_new_input_once_even_after_midnight(self):
+        for slot,moment in (('evening',DAY+'T21:22:00'),('overnight','2026-10-27T02:22:00')):
+            m=dict(partial(),execution_identity=runner.implementation_identity())
+            clock=Clock(moment);client=MarkerClient()
+            values={g.MANIFEST:m,g.COLLECTOR_STATUS:collector()}
+            def fetch(key):return values.get(key,client.objects.get(key))
+            def claim(key,attempt):return g.claim_repair(client,'INVENTED',key,attempt)
+            result=g.run_automatic_guard(fetch,slot,DAY,clock=clock,claim=claim)
+            self.assertEqual(result['reason'],'TODAY_MODEL_INPUT_REPAIR_DUE')
+            self.assertEqual(set(client.objects),{g.repair_key(DAY)})
+            self.assertEqual(g.run_automatic_guard(fetch,slot,DAY,clock=clock)['should_run'],'false')
+            self.assertEqual(len(client.calls),1)
+
+    def test_collector_and_evening_race_share_one_repair_key(self):
+        clock=Clock(DAY+'T21:30:00')
+        values={g.MANIFEST:dict(partial(),execution_identity=runner.implementation_identity()),
+                g.COLLECTOR_STATUS:collector()}
+        barrier=threading.Barrier(2);client=MarkerClient()
+        def claim(key,attempt):
+            barrier.wait(timeout=3)
+            return g.claim_repair(client,'INVENTED',key,attempt)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            collector_run=pool.submit(g.run_guard,values.get,clock,claim=claim)
+            native_run=pool.submit(g.run_automatic_guard,values.get,'evening',DAY,clock=clock,claim=claim)
+            results=[collector_run.result(),native_run.result()]
+        self.assertEqual(sorted(result['should_run'] for result in results),['false','true'])
+        self.assertEqual(set(client.objects),{g.repair_key(DAY)})
+
     def test_old_invalid_complete_and_committed_checkpoints_do_not_resume(self):
         m=manifest(DAY)
         for change in ({'as_of':'2026-10-23'},{'state':'COMMITTED'},

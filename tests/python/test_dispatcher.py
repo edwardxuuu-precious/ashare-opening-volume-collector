@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from deploy.actions.dispatcher import SHANGHAI, STATE_KEY, choose_work, dispatch_once, installation_token
+from deploy.actions.dispatcher import (CATCHUP_FAILURE_LIMIT, SHANGHAI, STATE_KEY, choose_work,
+                                       dispatch_chips_once, dispatch_once, installation_token, trim_ledger)
 from deploy.actions.scheduler import template
 
 try:
@@ -74,6 +75,39 @@ class FakeGitHub:
 
 
 class DispatcherDecisionTests(unittest.TestCase):
+    def test_verified_primary_and_complete_collection_leave_late_slots_to_native_cron(self):
+        day = '2026-09-08'
+        s3 = MemoryS3(status(targets={day: {'dataComplete': True, 'priceDataComplete': True}}))
+        primary = {'state': 'submitted', 'runId': 100, 'auto_slot': 'primary', 'as_of': day}
+        s3.data[STATE_KEY] = {'attempts': {'chips:' + day + ':primary': primary}}
+        github = FakeGitHub()
+        github.runs[100] = {'status': 'completed', 'conclusion': 'success'}
+        with patch.object(s3, 'get_object', wraps=s3.get_object) as reads:
+            result = dispatch_chips_once({}, s3, 'bucket', lambda: github, at('21:22'))
+            overnight = dispatch_chips_once({}, s3, 'bucket', lambda: self.fail('No second GitHub poll'),
+                                            at('02:22', '2026-09-09'))
+        for decision in (result, overnight):
+            self.assertEqual(decision['reason'], 'chip_native_catchup')
+            self.assertFalse(decision['dispatched'])
+        self.assertEqual([request['Key'] for request in s3.writes], [STATE_KEY])
+        self.assertEqual({call.kwargs.get('Key') or call.args[1] for call in reads.call_args_list},
+                         {'collector/refresh-status.json', STATE_KEY})
+
+    def test_failed_primary_preserves_watchdog_even_with_complete_collection(self):
+        day = '2026-09-08'
+        s3 = MemoryS3(status(targets={day: {'dataComplete': True, 'priceDataComplete': True}}))
+        primary = {'state': 'submitted', 'runId': 100, 'auto_slot': 'primary', 'as_of': day}
+        s3.data[STATE_KEY] = {'attempts': {'chips:' + day + ':primary': primary}}
+        github = FakeGitHub()
+        github.active = lambda workflow: False
+        github.dispatch_chips = lambda work: {'workflow_run_id': 101}
+        for observation in ({'status': 'completed', 'conclusion': 'failure'}, RuntimeError('unavailable')):
+            s3.data[STATE_KEY] = {'attempts': {'chips:' + day + ':primary': primary}}
+            with patch.object(github, 'run', side_effect=[observation]):
+                result = dispatch_chips_once({}, s3, 'bucket', lambda: github, at('21:22'))
+            self.assertTrue(result['dispatched'])
+            self.assertEqual(result['auto_slot'], 'evening')
+
     def test_price_boundary_matches_collector_contract(self):
         from deploy.actions.dispatcher import PRICE_REQUIRED_FROM
         from backend.scripts.reconciliation import PRICE_REQUIRED_FROM as collector_boundary
@@ -265,6 +299,84 @@ class DispatcherDecisionTests(unittest.TestCase):
 
 
 class DispatcherExecutionTests(unittest.TestCase):
+    def test_status_timeout_with_no_response_is_preserved_and_does_not_dispatch(self):
+        from botocore.exceptions import ReadTimeoutError
+        s3 = MemoryS3(status())
+        with patch.object(s3, 'get_object', side_effect=ReadTimeoutError(endpoint_url='offline')), \
+                self.assertRaises(ReadTimeoutError):
+            dispatch_once({}, s3, 'bucket', self.fail, at('07:00'))
+        self.assertFalse(s3.writes)
+
+    def test_legacy_catchup_storm_stops_before_token_or_write(self):
+        s3 = MemoryS3(status(targets={"2026-09-07": {"pendingCount": 1}}))
+        s3.data[STATE_KEY] = {"attempts": {"catchup:2026-09-07": {"failures": 561, "runId": 22}}}
+        for phase in ("catchup", "watchdog"):
+            result = dispatch_once({"phase": phase}, s3, "bucket", self.fail, at("07:00"))
+            self.assertEqual(result, {"dispatched": False, "reason": "catchup_failure_limit"})
+        self.assertFalse(s3.writes)
+
+    def test_december_legacy_ledger_survives_trim_without_backlog_and_never_dispatches(self):
+        now = at("07:00", "2026-12-28")
+        day = "2026-12-07"
+        s3 = MemoryS3(status(calendarDates=[day, "2026-12-28"], calendarValidThrough="2026-12-31",
+                             targetDate=day, pendingCount=1))
+        ledger = {"attempts": {"catchup:" + day: {"failures": 561, "lastDispatchAt": day+"T09:00:00Z"}}}
+        trim_ledger(ledger, now)
+        s3.data[STATE_KEY] = ledger
+        for phase in ("watchdog", "catchup"):
+            self.assertEqual(dispatch_once({"phase": phase}, s3, "bucket", self.fail, now),
+                             {"dispatched": False, "reason": "catchup_failure_limit"})
+        self.assertFalse(s3.writes)
+
+    def test_collection_status_fallback_preserves_progress_and_defers_healthy_late_slot(self):
+        github = FakeGitHub()
+        s3 = MemoryS3({})
+        fallback = "data/collection-status.json"
+        s3.data[fallback] = status(targetDate="2026-09-07", pendingCount=1)
+        key = "catchup:2026-09-07"
+        s3.data[STATE_KEY] = {"attempts": {key: {"failures": 5, "backlog": {"pendingCount": 2}}}}
+        self.assertTrue(dispatch_once({}, s3, "bucket", lambda: github, at("07:00"))["dispatched"])
+        record = s3.data[STATE_KEY]["attempts"][key]
+        self.assertEqual((record["failures"], record["backlog"]), (0, {"pendingCount": 1}))
+        day = "2026-09-08"
+        s3.data[fallback] = status(latestDate=day, dataComplete=True, priceDataComplete=True)
+        primary = dict(state="submitted", as_of=day, auto_slot="primary", runId=1, successfulRunId=1)
+        s3.data[STATE_KEY]["attempts"]["chips:"+day+":primary"] = primary
+        self.assertEqual(dispatch_chips_once({}, s3, "bucket", self.fail, at("21:22"))["reason"],
+                         "chip_native_catchup")
+
+    def test_nth_stalled_failure_stops_even_after_backoff_until_real_progress(self):
+        now, github = at("08:00"), FakeGitHub()
+        key = "catchup:2026-09-07"
+        s3 = MemoryS3(status(targets={"2026-09-07": {"pendingCount": 2, "lastAttemptedAt": now.isoformat()}}))
+        s3.data[STATE_KEY] = {"attempts": {key: {"runId": 22, "failures": CATCHUP_FAILURE_LIMIT - 1,
+                                                "backlog": {"pendingCount": 2}}}}
+        github.runs[22] = {"status": "completed", "conclusion": "failure",
+                           "updated_at": (now - timedelta(hours=1)).isoformat()}
+        result = dispatch_once({}, s3, "bucket", lambda: github, now)
+        self.assertEqual(result["reason"], "catchup_failure_limit")
+        self.assertEqual(s3.data[STATE_KEY]["attempts"][key]["failures"], CATCHUP_FAILURE_LIMIT)
+        self.assertFalse(github.dispatched)
+        s3.data["collector/refresh-status.json"]["targets"]["2026-09-07"]["pendingCount"] = 1
+        self.assertTrue(dispatch_once({}, s3, "bucket", lambda: github, now)["dispatched"])
+        record = s3.data[STATE_KEY]["attempts"][key]
+        self.assertEqual(record["failures"], 0)
+        self.assertEqual(record["backlog"], {"pendingCount": 1})
+
+    def test_breaker_rotates_to_other_history_and_preserves_today_priority(self):
+        saved = status(targets={"2026-09-07": {"pendingCount": 1}, "2026-09-04": {"pendingCount": 2}})
+        attempts = {"catchup:" + day: {"failures": 561} for day in ("2026-09-07", "2026-09-08")}
+        for clock, phase, day in (("07:00", "catchup", "2026-09-04"),
+                                  ("10:00", "opening", "2026-09-08"), ("15:30", "close", "2026-09-08")):
+            work, _ = choose_work(saved, "watchdog", at(clock), attempts)
+            self.assertEqual((work["phase"], work["target_date"]), (phase, day))
+
+    def test_tripped_target_survives_ledger_trim_only_within_automatic_window(self):
+        ledger = {"attempts": {key: {"failures": 561, "lastDispatchAt": "2026-03-09T00:00:00Z"}
+                               for key in ("catchup:2026-03-09", "catchup:2026-03-06", "close:2026-03-09")}}
+        trim_ledger(ledger, at())
+        self.assertEqual(list(ledger["attempts"]), ["catchup:2026-03-09"])
+
     def test_expired_backlog_does_not_mint_token_write_ledger_or_dispatch(self):
         s3 = MemoryS3(status(calendarDates=["2026-03-06", "2026-09-24", "2026-09-28"],
                              calendarValidThrough="2026-09-28", targets={

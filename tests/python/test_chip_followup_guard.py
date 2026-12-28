@@ -64,6 +64,15 @@ class Decisions(unittest.TestCase):
             with self.assertRaises(ValueError):g.verify_publication(m,'2026-10-26')
 
 class Followup(unittest.TestCase):
+    def test_skips_outside_the_window_and_active_writers_do_not_probe_concentration(self):
+        def forbidden(key):self.fail(key)
+        early=g.run_guard(forbidden,Clock('2026-10-26T10:00:00'))
+        self.assertFalse(g.concentration_due(early,None,forbidden))
+        day='2026-10-26'
+        for reason in ('CHIP_WRITER_ACTIVE','WORKER_CLEANUP_NOT_CONFIRMED','AUTOMATIC_SLOT_CLAIM_CONFLICT'):
+            self.assertFalse(g.concentration_due(dict(early,reason=reason),manifest(day),forbidden))
+        self.assertTrue(g.concentration_due({'should_run':'true'},None,forbidden))
+
     def test_before_close_never_reads_metadata(self):
         def forbidden(key):self.fail('Unexpected metadata read')
         self.assertEqual(g.run_guard(forbidden,Clock('2026-10-26T10:00:00'))['should_run'],'false')
@@ -105,8 +114,15 @@ class Followup(unittest.TestCase):
 class TrustAndTransport(unittest.TestCase):
     def test_trusted_completions_and_fork_rejection(self):
         event={'action':'completed','workflow_run':{'status':'completed','name':g.WORKFLOW,
-            'head_branch':'main','head_repository':{'full_name':g.REPOSITORY},'conclusion':'failure'}}
-        g.trusted_event(event) # A failed close collection can still hand off safely.
+            'head_branch':'main','head_repository':{'full_name':g.REPOSITORY},'conclusion':'success'}}
+        g.trusted_event(event)
+        for conclusion in ('failure','cancelled','timed_out','skipped',None):
+            bad=copy.deepcopy(event)
+            if conclusion is None:
+                del bad['workflow_run']['conclusion']
+            else:
+                bad['workflow_run']['conclusion']=conclusion
+            with self.subTest(conclusion=conclusion),self.assertRaises(ValueError):g.trusted_event(bad)
         for field,value in [('head_branch','topic'),('name','Other'),('status','in_progress'),
             ('head_repository',{'full_name':'INVENTED_FORK/repo'})]:
             bad=copy.deepcopy(event);bad['workflow_run'][field]=value

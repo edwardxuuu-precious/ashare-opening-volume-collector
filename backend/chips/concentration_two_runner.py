@@ -48,6 +48,26 @@ def expected_fingerprint(manifest, members, axis, closure):
                    'rule': RULE, 'closure': closure, 'sessions': axis[-21:], 'streak_sessions': axis})
 
 
+# Exact file identities at the pre-shard release. The unchanged model,
+# calendar, numerical engine and all other files still come from the closure.
+PRE_SHARD_READERS = {
+    'history.py': 'b89a656eb411e8ed93a573db4425d28537a48209d2041071b21e2e2d081b8954',
+    'concentration_runner.py': 'dd8a91b161b6ceb2f7639e8ccd5be0a249528d0d940a33b5e173d7f94feceb68',
+}
+
+
+def existing_fingerprint(manifest, members, axis, closure, observed):
+    # Sealed finals cannot be rewritten. Accept only exact earlier source closures,
+    # never use an unverified stored fingerprint for a new calculation or checkpoint.
+    current = expected_fingerprint(manifest, members, axis, closure)
+    if observed != current and not {'frame_index_sha256', 'raw_lineage_sha256'}.intersection(manifest):
+        legacy = {**closure, **PRE_SHARD_READERS,
+                  'concentration_two_runner.py': '760b50075e26651eaf5c1024521f6c467b31ff1ed06ef76e76705575712d7d03'}
+        if observed == expected_fingerprint(manifest, members, axis, legacy):
+            return observed
+    return current
+
+
 def checkpoint_prefix(manifest, fingerprint):
     return f'collector/chips/concentration-two-v1/{manifest["dataset_id"]}/{fingerprint}'
 
@@ -56,7 +76,8 @@ def legacy_checkpoint(manifest, members, axis, closure):
     if manifest['dataset_id'] != LEGACY_SEGMENT_DATASET or manifest['as_of'] != LEGACY_SEGMENT_DATE:
         return None
     previous = {**closure, 'concentration_two_runner.py': LEGACY_RUNNER_SHA}
-    if expected_fingerprint(manifest, members, axis, previous) != LEGACY_SEGMENT_FP:
+    if not any(expected_fingerprint(manifest, members, axis, files) == LEGACY_SEGMENT_FP
+               for files in (previous, {**previous, **PRE_SHARD_READERS})):
         return None
     return {'input_fingerprint': LEGACY_SEGMENT_FP, 'runner_sha256': LEGACY_RUNNER_SHA,
             'prefix': checkpoint_prefix(manifest, LEGACY_SEGMENT_FP)}
@@ -139,9 +160,12 @@ def read_verified_v2(store, manifest, members):
     from .concentration_v2 import RULE as V2_RULE
     from .concentration_v2_runner import source_closure as v2_closure
     axis = supported_sessions(manifest['as_of'])
-    old_fp = digest({'manifest': manifest, 'members': [r['security_id'] for r in members], 'rule': V2_RULE,
-                     'closure': v2_closure(), 'sessions': axis[-21:], 'streak_sessions': axis, 'lineage': old['lineage']})
-    if (old_fp != PINNED_FP or old != v2_document(manifest, old.get('rows', []), input_fingerprint=old_fp, lineage=old['lineage'])
+    files = v2_closure()
+    inputs = {'manifest': manifest, 'members': [r['security_id'] for r in members], 'rule': V2_RULE,
+              'sessions': axis[-21:], 'streak_sessions': axis, 'lineage': old['lineage']}
+    if (not any(digest({**inputs, 'closure': closure}) == PINNED_FP
+                for closure in (files, {**files, **PRE_SHARD_READERS}))
+            or old != v2_document(manifest, old.get('rows', []), input_fingerprint=PINNED_FP, lineage=old['lineage'])
             or [r['security_id'] for r in old['rows']] != [m['security_id'] for m in members]):
         raise ValueError('TWO_PINNED_V2_SOURCE_OR_UNIVERSE_CONFLICT')
     rows = [{**row, 'groups': {key: row['groups'][key] for key in ('20', 'LONG')}} for row in old['rows']]
@@ -187,6 +211,8 @@ def run(store, *, dataset=None, max_minutes=20, workers=2, publish=False, out=No
             'legacy_checkpoint': legacy}
     existing = store.get(final_key)
     if existing is not None:
+        fingerprint = existing_fingerprint(manifest, members, axis, closure, existing.get('input_fingerprint'))
+        base['input_fingerprint'] = fingerprint
         validate_lineage(existing.get('lineage'), manifest)
         if existing['lineage'] != FRESH_LINEAGE:
             projected, checked_lineage = read_verified_v2(store, manifest, members)

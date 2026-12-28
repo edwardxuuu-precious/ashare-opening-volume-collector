@@ -168,6 +168,19 @@ class TwoGroups(unittest.TestCase):
                     self.run_local(store, publish=True)
                 screening['rows'][0][field] = before
 
+    def test_pre_shard_segment_remains_pinned_across_archive_reader_migration(self):
+        manifest = source_manifest(1)
+        axis = engine.supported_sessions(manifest['as_of'])
+        members = [{'security_id': '999990'}]
+        closure = runner.source_closure()
+        prior = {**closure, **runner.PRE_SHARD_READERS, 'concentration_two_runner.py': runner.LEGACY_RUNNER_SHA}
+        old_fp = runner.expected_fingerprint(manifest, members, axis, prior)
+        with patch.multiple(runner, LEGACY_SEGMENT_DATASET=DATASET, LEGACY_SEGMENT_DATE=manifest['as_of'],
+                            LEGACY_SEGMENT_FP=old_fp):
+            self.assertEqual(runner.legacy_checkpoint(manifest, members, axis, closure)['input_fingerprint'], old_fp)
+            changed = {**closure, 'model.py': 'a'*64}
+            self.assertIsNone(runner.legacy_checkpoint(manifest, members, axis, changed))
+
     def test_explicit_legacy_bridge_reuses_verified_nodes_without_rewriting_them(self):
         store = self.seed_segments(1)
         manifest = store.objects[runner.MANIFEST]
@@ -285,6 +298,13 @@ class TwoGroups(unittest.TestCase):
             self.assertEqual(store.writes.count(migrated['final_key']), 1)
             with self.assertRaisesRegex(ValueError, 'LINEAGE_CONFLICT'):
                 runner.validate_lineage({**doc['lineage'], 'summary_sha256':'bad'}, manifest)
+            prior_fp = runner.digest({'manifest': manifest, 'members': [m['security_id'] for m in members],
+                                      'rule': v2.RULE, 'closure': {**v2_closure(), **runner.PRE_SHARD_READERS},
+                                      'sessions': axis[-21:], 'streak_sessions': axis, 'lineage': lineage})
+            prior = v2.concentration_document(manifest, rows, input_fingerprint=prior_fp, lineage=lineage)
+            with patch.multiple(runner, PINNED_FP=prior_fp, PINNED_SHA=runner.digest(prior)), \
+                    patch.dict(store.objects, {old_key: prior}):
+                self.assertEqual(runner.read_verified_v2(store, manifest, members)[0], doc['rows'])
             store.objects[old_key]['rows'][0]['name'] = 'TAMPERED'
             with self.assertRaisesRegex(ValueError, 'HASH_CONFLICT'):
                 runner.run(store, workers=1, publish=True)

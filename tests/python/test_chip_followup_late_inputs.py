@@ -56,6 +56,28 @@ class MarkerClient:
 
 
 class LateDecisions(unittest.TestCase):
+    def test_prior_session_only_gaps_do_not_spend_todays_repair_but_mixed_gaps_can(self):
+        value=partial()
+        value['input_repair']['historical_gap_count']=1
+        self.assertEqual(g.decide(NOW,value,None,collector())['reason'],'HISTORICAL_MODEL_INPUT_REQUIRED')
+        self.assertEqual(g.model_missing_count(value),1)
+        value['model_ready_count']=3
+        value['input_repair']['model_missing_count']=2
+        self.assertEqual(g.decide(NOW,value,None,collector())['reason'],'TODAY_MODEL_INPUT_REPAIR_DUE')
+        for invalid in (True,'1',-1,3):
+            value['input_repair']['historical_gap_count']=invalid
+            with self.assertRaisesRegex(ValueError,'INVALID_HISTORICAL_GAP_COUNT'):
+                g.decide(NOW,value,None,collector())
+
+    def test_overnight_claim_is_bound_to_previous_target_and_window(self):
+        now=at('2026-10-27T02:30:00')
+        attempt=dict(marker(),claimed_at=now.isoformat(),collector_progress_at='2026-10-27T00:30:00+08:00')
+        g.valid_repair_marker(attempt,DAY,now)
+        for stamp in ('2026-10-27T02:19:59','2026-10-27T15:40:00','2026-10-28T02:25:00'):
+            claimed=at(stamp)
+            with self.assertRaises(ValueError):
+                g.valid_repair_marker(dict(attempt,claimed_at=claimed.isoformat()),DAY,claimed)
+
     def test_one_missing_model_requires_later_current_day_collector_progress(self):
         for legacy in (False,True):
             with self.subTest(legacy=legacy):
@@ -147,10 +169,11 @@ class LateHandoffs(unittest.TestCase):
         self.assertEqual(result['should_run'],'true');self.assertEqual(result['max_minutes'],'285')
         self.assertEqual(len(client.calls),1);call=client.calls[0]
         self.assertEqual(call['IfNoneMatch'],'*');self.assertEqual(call['ServerSideEncryption'],'AES256')
-        self.assertEqual(reads,[g.MANIFEST,g.LEASE,g.CHIP_STATUS,g.COLLECTOR_STATUS,g.repair_key(DAY),g.LEASE])
-        fetch,_,clock=self.inputs(stored=client.objects[g.repair_key(DAY)])
+        self.assertEqual(reads,[g.MANIFEST,g.LEASE,g.CHIP_STATUS,g.repair_key(DAY),g.COLLECTOR_STATUS,g.LEASE])
+        fetch,reads,clock=self.inputs(stored=client.objects[g.repair_key(DAY)])
         def forbidden(*args):self.fail('Spent marker was claimed again')
         self.assertEqual(g.run_guard(fetch,clock,clock.sleep,forbidden)['should_run'],'false')
+        self.assertNotIn(g.COLLECTOR_STATUS,reads)
 
     def test_two_simultaneous_guards_have_exactly_one_cas_winner(self):
         client=MarkerClient();barrier=threading.Barrier(2)
@@ -214,7 +237,7 @@ class LateHandoffs(unittest.TestCase):
             self.assertEqual(result['should_run'],'false' if m and m['as_of']==DAY else 'true')
 
     def test_verify_main_reads_only_manifest_and_never_claims_a_marker(self):
-        event={'action':'completed','workflow_run':{'status':'completed','name':g.WORKFLOW,
+        event={'action':'completed','workflow_run':{'status':'completed','conclusion':'success','name':g.WORKFLOW,
             'head_branch':'main','head_repository':{'full_name':g.REPOSITORY}}}
         reads=[]
         def read(_client,_bucket,key):reads.append(key);return partial()

@@ -20,7 +20,8 @@ SOURCES = [
         'display', 'limit_reference', 'golden', 'history', 'stability', 'suspension_evidence',
         'concentration', 'concentration_runner', 'concentration_v2', 'concentration_v2_runner',
         'concentration_two', 'concentration_two_runner', 'concentration_publication')]
-SOURCES += ['backend/chips/price_geometry.py']
+SOURCES += ['backend/chips/price_geometry.py', 'backend/chips/handoff.py', 'backend/chips/model_shards.py',
+            'backend/chips/raw_cache.py', 'backend/detail_bundles.py']
 SOURCES += ['backend/golden/' + name + '.py' for name in ('__init__','anchors','automatic','watchlist','daily','annotations','sources','update')]
 SOURCES += ['backend/trend_volume/' + name + '.py' for name in ('__init__', 'types', 'frozen_v3', 'model', 'daily')]
 SOURCES += ['backend/golden_projection/' + name for name in ('__init__.py', 'policy.json', 'model.py', 'daily.py', 'index_sources.py')]

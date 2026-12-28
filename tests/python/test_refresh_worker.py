@@ -165,6 +165,53 @@ class RefreshWorkerTests(unittest.TestCase):
         self.assertIsNone(published['first15Volume'])
         self.assertIsNone(published['ratio'])
 
+    def test_historical_bj_zero_without_explanation_requires_evidence_not_cutoff(self):
+        day, code = '2026-12-07', '920023'
+        self.clock = Clock('2026-12-27T07:00:00+08:00')
+        self.codes = (code,)
+        saved = row(code, status='suspended', first15Volume=None, dailyVolume=0,
+                    ratio=None, pctChange=None, amplitude=None, **missing_prices('not_traded'),
+                    noTradeEvidence=dict(kind='explicit_zero_daily_volume', provider='sina',
+                                         date=day, symbol='bj'+code, volume=0))
+        self.write(day+'.json', dict(date=day, universeTotal=1, rows=[saved]))
+        with patch.object(worker, 'reviewed_no_trade_evidence', return_value=None):
+            self.assertEqual(self.run_worker(target=day, calendar_dates=[day]), 0)
+        self.assertEqual(self.pool.tasks, [])
+        status = self.visible()
+        self.assertEqual(status['attemptedThisRun'], 0)
+        self.assertEqual(status['exitReason'], 'source_evidence_required')
+        self.assertEqual(status['outcome'], 'incomplete_checkpointed')
+        self.assertFalse(status['dataComplete'])
+        self.assertEqual(status['specialStatusUnexplained'], 1)
+        self.assertEqual(status['pendingCount'], 1)
+        self.assertEqual(status['retryableCount'], 0)
+        self.assertEqual(status['automaticActionableCount'], 0)
+        self.assertEqual(status['sourceBlockedCodes'], [code])
+        cache = self.read('refresh-state.json')
+        self.assertTrue(worker.refresh.all_sources_held(cache['targets'][day]['summary']))
+        self.assertIsNone(worker.refresh.select_target('catchup', None, [day], cache, {}, self.clock.now()))
+        self.assertEqual(worker.refresh.select_target('catchup', day, [day], cache, {}, self.clock.now()), day)
+
+    def test_only_unreviewed_historical_bj_explanation_is_held_in_mixed_markets(self):
+        day = '2026-12-07'
+        codes = ('920023', '600519', '000001')
+        items = [dict(code=code) for code in codes]
+        rows = {code: row(code, status='suspended', first15Volume=None, dailyVolume=0, ratio=None,
+                          pctChange=None, amplitude=None, **missing_prices('not_traded'),
+                          noTradeEvidence=dict(kind='explicit_zero_daily_volume', provider='sina', date=day,
+                                               symbol=market+code, volume=0))
+                for code, market in zip(codes, ('bj', 'sh', 'sz'))}
+        for phase, today, reviewed, blocked in (('catchup', '2026-12-28', None, ['920023']),
+                                                ('close', day, None, []), ('opening', '2026-12-28', None, []),
+                                                ('catchup', '2026-12-28', {'reviewed': True}, [])):
+            with self.subTest(phase=phase, today=today, reviewed=reviewed), \
+                    patch.object(worker, 'now', return_value=datetime.fromisoformat(today+'T16:00:00+08:00')), \
+                    patch.object(worker, 'reviewed_no_trade_evidence', return_value=reviewed):
+                result = worker.metrics(items, rows, dict(date=day, attempts={}), phase)
+                self.assertEqual(result['sourceBlockedCodes'], blocked)
+                self.assertEqual(result['pendingCount'], 3)
+                self.assertEqual(result['automaticActionableCount'], 3-len(blocked))
+
     def test_summary_separates_core_completion_from_ohlc_completion(self):
         item = {'code': CODES[0]}
         core = row(CODES[0])
@@ -658,8 +705,12 @@ class RefreshWorkerTests(unittest.TestCase):
     def test_published_rows_repair_checkpoint_after_runner_dies_before_archive(self):
         self.write(DAY + '.json', dict(date=DAY, rows=[row(CODES[0])]))
         self.write('checkpoint/' + CODES[0] + '.json', dict(code=CODES[0], days={OLDER: row(CODES[0])}))
+        cloud_worker.Publisher(self.client, 'fixture', self.out).save_checkpoint()
+        self.client.writes.clear()
         self.assertEqual(self.run_worker(), 0)
         self.assertEqual(self.pool.tasks, [])
+        self.assertEqual(self.visible()['attemptedThisRun'], 0)
+        self.assertIn('collector/checkpoint.tar.gz', [w['Key'] for w in self.client.writes])
         saved = self.read('checkpoint/' + CODES[0] + '.json')['days']
         self.assertEqual(saved[DAY], row(CODES[0]))
         self.assertEqual(saved[OLDER], row(CODES[0]))
@@ -773,12 +824,17 @@ class RefreshWorkerTests(unittest.TestCase):
         self.assertEqual(self.run_worker(), 0)
         complete = self.visible()
         cached = self.read('refresh-state.json')['targets'][DAY]
+        key = 'collector/checkpoint.tar.gz'
+        receipt = dict(self.publisher.state.receipts[key])
+        self.client.writes.clear()
         self.clock = Clock('2026-09-08T07:30:00+08:00')
         self.assertEqual(self.run_worker(lambda _task: self.fail('A complete target must not be fetched again')), 0)
         self.assertFalse(self.pool.tasks)
         second = self.visible()
         self.assertTrue(second['dataComplete'])
         self.assertEqual(second['attemptedThisRun'], 0)
+        self.assertNotIn(key, [w['Key'] for w in self.client.writes])
+        self.assertEqual(self.publisher.state.receipts[key], receipt)
         self.assertEqual(second['firstPassCompletedAt'], complete['firstPassCompletedAt'])
         self.assertEqual(second['fullyPublishedAt'], complete['fullyPublishedAt'])
         self.assertEqual(self.read('refresh-state.json')['targets'][DAY]['attempts'], cached['attempts'])

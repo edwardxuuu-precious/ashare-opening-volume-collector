@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-import concurrent.futures
 from datetime import datetime, timedelta, timezone
 import gzip
 from pathlib import Path
@@ -11,7 +10,9 @@ import time
 import uuid
 
 from backend.chips.calendar import sessions
-from backend.trend_volume.daily import Storage, validate_source, latest_completed_session
+from backend.chips.handoff import local_frames
+from backend.detail_bundles import MAX_BUNDLE_BYTES, MAX_BUNDLE_DECODED, publish_bundles
+from backend.trend_volume.daily import Storage, read_stocks, stock_inputs, latest_completed_session
 from .model import RULE_ID, POLICY_SHA256, classify_frame, unknown_detail, digest, encoded, parameter_values
 from .index_sources import INDEX_SPECS, INDEX_SYMBOLS, BaoIndexSource, ReadyIndex, prepare_indices
 
@@ -47,7 +48,16 @@ def implementation_identity():
     files = {name: digest((root / name).read_bytes().replace(b'\r\n', b'\n'))
              for name in ('__init__.py', 'policy.json', 'model.py', 'daily.py', 'index_sources.py')}
     files['price_geometry.py'] = digest((root.parent / 'chips' / 'price_geometry.py').read_bytes().replace(b'\r\n', b'\n'))
+    for name in ('detail_bundles.py', 'chips/handoff.py'):
+        files[name] = digest((root.parent / name).read_bytes().replace(b'\r\n', b'\n'))
     return {'sha256': digest(encoded(files)), 'files': files, 'rule_id': RULE_ID, 'policy_sha256': POLICY_SHA256}
+
+
+def generation_id(manifest_sha, screen_sha, previous_id, generation_day, index_fingerprint, identity):
+    return digest(encoded({'source_manifest_sha256': manifest_sha, 'source_screening_sha256': screen_sha,
+                           'previous_dataset_id': previous_id, 'generation_day': generation_day,
+                           'index_source_fingerprint': index_fingerprint,
+                           'execution_identity': identity['sha256']}))[:16]
 
 
 def previous_publication(store, current, requested):
@@ -61,12 +71,13 @@ def previous_publication(store, current, requested):
     if previous_id is None:
         return None
     previous, _, _ = store.get(PREFIX + previous_id + '/manifest.json')
-    if not previous or previous.get('dataset_id') != previous_id or previous.get('as_of', requested) >= requested:
+    if (not isinstance(previous, dict) or previous.get('schema') != current['schema']
+            or previous.get('dataset_id') != previous_id or previous.get('as_of', requested) >= requested):
         raise ValueError('PREVIOUS_PROJECTION_PUBLICATION_INVALID')
     return previous
 
 
-def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
+def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_chips_dir=None,
         index_source_factory=BaoIndexSource):
     if type(max_seconds) is not int or not 120 <= max_seconds <= 900 or type(workers) is not int or not 1 <= workers <= 16:
         raise ValueError('BOUNDED_RUNTIME_AND_WORKERS_REQUIRED')
@@ -111,24 +122,24 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
         if source.get('as_of') != requested:
             raise ValueError('SOURCE_DATE_DIFFERS_FROM_REQUESTED_SESSION')
         source_dataset = source.get('active_slot')
-        screening, _, source_screen_sha = store.get(SOURCE_PREFIX + str(source_dataset) + '/screening.json',
-                                                     max_bytes=6 * 1024 * 1024, max_decoded_bytes=64 * 1024 * 1024)
-        stocks = validate_source(source, screening)
-        stock_total = len(stocks)
+        identity = implementation_identity()
+        stocks, source_screen_sha, same = stock_inputs(
+            store, current, source, source_manifest_sha, identity, 'stock.golden-projection.daily.manifest.v1')
+        stock_total = source['universe_total']
         total = stock_total + len(INDEX_SPECS)
-        status('RUNNING', '正在核对股票来源并准备两个指数的同日行情。')
+        if stocks is not None:
+            status('RUNNING', '正在核对股票来源并准备两个指数的同日行情。')
+        # Index availability can change independently of an immutable chip scan.
         indices = prepare_indices(store, requested, deadline=deadline - 75,
                                   source_factory=index_source_factory)
         index_inputs = {item.spec.code: item for item in indices.inputs}
-        identity = implementation_identity()
-        if (current and current.get('source_dataset_id') == source_dataset
-                and current.get('execution_identity', {}).get('sha256') == identity['sha256']
-                and current.get('source_manifest_sha256') == source_manifest_sha
-                and current.get('source_screening_sha256') == source_screen_sha
-                and current.get('index_source_fingerprint') == indices.fingerprint
-                and current.get('index_source_dataset_id') == indices.dataset_id
-                and current.get('as_of') == requested):
-            dataset = current['dataset_id']
+        if same and current.get('index_source_fingerprint') == indices.fingerprint:
+            dataset = generation_id(source_manifest_sha, source_screen_sha, current.get('previous_dataset_id'),
+                                    local_day(current['generated_at']), indices.fingerprint, identity)
+            if (current.get('dataset_id') != dataset or current.get('index_source_dataset_id') != indices.dataset_id
+                    or current.get('stock_total') != stock_total or current.get('universe_total') != total
+                    or current.get('index_symbols') != list(INDEX_SYMBOLS) or current.get('index_total') != len(INDEX_SPECS)):
+                raise ValueError('PROJECTION_PUBLICATION_IDENTITY_CONFLICT')
             scanned = total
             status('COMMITTED', '行情和画线规则未变化，保留同一完整批次。')
             return {'outcome': 'ALREADY_COMMITTED', 'as_of': requested, 'dataset_id': current['dataset_id'],
@@ -136,13 +147,13 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
                     'universe_total': total,
                     'source_reads': getattr(store, 'source_reads', 0) - source_reads_before,
                     'new_market_source_requests': indices.provider_queries, 'index_source_attempts': indices.attempts}
+        if stocks is None:
+            stocks, source_screen_sha = read_stocks(store, source)
         previous = previous_publication(store, current, requested)
         previous_id = previous['dataset_id'] if previous else None
         generation_day = local_day(now())
-        dataset = digest(encoded({'source_manifest_sha256': source_manifest_sha, 'source_screening_sha256': source_screen_sha,
-                                  'previous_dataset_id': previous_id, 'generation_day': generation_day,
-                                  'index_source_fingerprint': indices.fingerprint,
-                                  'execution_identity': identity['sha256']}))[:16]
+        dataset = generation_id(source_manifest_sha, source_screen_sha, previous_id,
+                                generation_day, indices.fingerprint, identity)
         meta_key = PREFIX + dataset + '/batch.json'
         metadata, _, _ = store.get(meta_key)
         binding = {'dataset_id': dataset, 'source_dataset_id': source_dataset, 'as_of': requested,
@@ -156,9 +167,24 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
         elif any(metadata.get(key) != value for key, value in binding.items()):
             raise ValueError('PARTIAL_BATCH_IDENTITY_CONFLICT')
         status('RUNNING', '正在检查波段与中轴，生成每日画线和收盘位置分类。')
-        rows, input_hashes = [], []
+        local = local_frames(local_chips_dir, source) if local_chips_dir else None
 
-        def calculate(stock):
+        def read_previous(name):
+            # The execution identity is immutable and already present on prior manifests.
+            # None denotes a legacy generation, {} a missing shard of a bundled one.
+            files = previous.get('execution_identity', {}).get('files', {})
+            if 'detail_bundles.py' not in files:
+                return None
+            bundle, _, _ = store.get(PREFIX + previous_id + '/' + name, source=True,
+                                     max_bytes=MAX_BUNDLE_BYTES, max_decoded_bytes=MAX_BUNDLE_DECODED)
+            if bundle is None:
+                return {}
+            if (not isinstance(bundle, dict) or bundle.get('dataset_id') != previous_id
+                    or not isinstance(bundle.get('details'), dict)):
+                raise ValueError('PREVIOUS_PROJECTION_BUNDLE_INVALID')
+            return bundle['details']
+
+        def calculate(stock, prior):
             code, name = stock['code'], stock['name']
             index_input = index_inputs.get(code)
             source_key = (index_input.key if isinstance(index_input, ReadyIndex) else None) if index_input else SOURCE_PREFIX + source_dataset + '/' + code + '.json'
@@ -174,11 +200,23 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
                 elif index_input:
                     frame = None
                 else:
-                    frame, _, source_sha = store.get(source_key, source=True)
+                    cached = local(code) if local else None
+                    if cached is not None:
+                        frame, source_sha = cached
+                    else:
+                        frame, _, source_sha = store.get(source_key, source=True)
                 old = None
                 missing_previous = False
                 if previous_id and (not index_input or code in previous.get('index_symbols', [])):
-                    old, _, previous_sha = store.get(PREFIX + previous_id + '/' + code + '.json', source=True)
+                    if prior is None:
+                        old, _, previous_sha = store.get(PREFIX + previous_id + '/' + code + '.json', source=True)
+                    elif code in prior:
+                        old = prior[code]
+                        previous_sha = digest(encoded(old))
+                    if old is not None and (not isinstance(old, dict) or old.get('dataset_id') != previous_id
+                            or old.get('as_of') != previous['as_of'] or old.get('code') != code
+                            or old.get('schema') != 'stock.golden-projection.daily.stock.v1'):
+                        raise RuntimeError('PREVIOUS_PROJECTION_DETAIL_INVALID')
                     missing_previous = old is None
                 kwargs['source_sha256'] = source_sha
                 if frame is None:
@@ -187,8 +225,8 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
                     detail = unknown_detail(**kwargs, reason='PREVIOUS_PROJECTION_FRAME_MISSING')
                 else:
                     detail = classify_frame(frame, **kwargs, previous=old)
-            except RuntimeError:
-                raise
+            except (TimeoutError, ConnectionError) as exc:
+                raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_RETRY_WITHOUT_FREEZING_UNKNOWN') from exc
             except (ValueError, UnicodeError, OSError, EOFError) as exc:
                 detail = unknown_detail(**kwargs, reason='INPUT_INVALID:' + type(exc).__name__)
             except Exception as exc:
@@ -197,40 +235,22 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print,
                     raise
                 raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_RETRY_WITHOUT_FREEZING_UNKNOWN') from exc
             detail.update(source_id=RULE_SOURCE_ID, rule_version=parameter_values()['version'], known_at=None)
-            store.put_immutable(PREFIX + dataset + '/' + code + '.json', detail)
-            return detail['row'], {'code': code, 'source_key': source_key, 'source_sha256': source_sha,
-                                   'previous_result_sha256': previous_sha, 'result_sha256': digest(encoded(detail))}
+            return detail, {'code': code, 'source_key': source_key, 'source_sha256': source_sha,
+                            'previous_result_sha256': previous_sha, 'result_sha256': digest(encoded(detail))}
 
-        iterator = iter(stocks + [{'code': spec.code, 'name': spec.name} for spec in INDEX_SPECS])
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            active = {}
+        def report(count):
+            nonlocal scanned
+            scanned = count
+            status('RUNNING', '正在检查波段与中轴，保留选用及弃画依据。')
+            if progress:
+                progress(encoded({'state': 'RUNNING', 'as_of': requested, 'scanned': scanned, 'total': total}).decode(), flush=True)
 
-            def fill():
-                while len(active) < workers and time.monotonic() < deadline - 75:
-                    try:
-                        stock = next(iterator)
-                    except StopIteration:
-                        break
-                    active[pool.submit(calculate, stock)] = stock['code']
-
-            fill()
-            saved_at = time.monotonic()
-            while active:
-                finished, _ = concurrent.futures.wait(active, timeout=10, return_when=concurrent.futures.FIRST_COMPLETED)
-                for future in finished:
-                    active.pop(future)
-                    row, audit = future.result()
-                    rows.append(row)
-                    input_hashes.append(audit)
-                    scanned += 1
-                if scanned >= 20 and all('SOURCE_STORAGE_READ_FAILED' in row['reasons'] for row in rows):
-                    raise RuntimeError('SOURCE_STORAGE_UNAVAILABLE_STOPPED')
-                if finished and scanned % 100 < workers or time.monotonic() - saved_at >= 30:
-                    status('RUNNING', '正在检查波段与中轴，保留选用及弃画依据。')
-                    if progress:
-                        progress(encoded({'state': 'RUNNING', 'as_of': requested, 'scanned': scanned, 'total': total}).decode(), flush=True)
-                    saved_at = time.monotonic()
-                fill()
+        members = stocks + [{'code': spec.code, 'name': spec.name} for spec in INDEX_SPECS]
+        rows, input_hashes = publish_bundles(
+            store, PREFIX, dataset, members, calculate, workers=workers, deadline=deadline - 75,
+            progress=report,
+            previous=read_previous if previous_id else None)
+        scanned = len(rows)
         if scanned != total:
             status('FAILED', '本轮未在时限内完成全部标的，未替换上次完整结果。')
             return {'outcome': 'INCOMPLETE', 'as_of': requested, 'dataset_id': dataset, 'scanned': scanned, 'total': total}
@@ -331,12 +351,14 @@ def main():
     parser.add_argument('--max-seconds', type=int, default=900)
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--max-source-mib', type=int, default=1024)
+    parser.add_argument('--local-chips-dir', type=Path)
     parser.add_argument('--receipt', type=Path)
     args = parser.parse_args()
     if not 32 <= args.max_source_mib <= 2048:
         parser.error('max-source-mib must be 32..2048')
     store = Storage(args.bucket, args.region, args.profile, args.max_source_mib * 1024 * 1024)
-    result = run(store, as_of=args.as_of, max_seconds=args.max_seconds, workers=args.workers)
+    result = run(store, as_of=args.as_of, max_seconds=args.max_seconds, workers=args.workers,
+                 local_chips_dir=args.local_chips_dir)
     if args.receipt:
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         args.receipt.write_bytes(encoded(result))

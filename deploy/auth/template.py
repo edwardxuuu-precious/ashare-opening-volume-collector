@@ -42,6 +42,12 @@ resources = {
              'ExpirationInDays': 7, 'NoncurrentVersionExpiration': {'NoncurrentDays': 7}},
             {'Id': 'stock-chips-old-versions-one-day', 'Status': 'Enabled', 'Prefix': 'collector/chips/',
              'NoncurrentVersionExpiration': {'NoncurrentDays': 1, 'NewerNoncurrentVersions': 3}},
+            {'Id': 'stock-chips-model-shards-old-versions-one-day', 'Status': 'Enabled', 'Prefix': 'collector/chips/model-shards/',
+             'NoncurrentVersionExpiration': {'NoncurrentDays': 1, 'NewerNoncurrentVersions': 3}},
+            # A delete marker above a write-once archive doesn't create three
+            # newer noncurrent versions. Bound its rollback window explicitly.
+            {'Id': 'stock-chips-raw-old-versions-seven-days', 'Status': 'Enabled', 'Prefix': 'collector/chips/raw/',
+             'NoncurrentVersionExpiration': {'NoncurrentDays': 7}},
             {'Id': 'stock-refresh-state-old-versions-one-day', 'Status': 'Enabled', 'Prefix': 'collector/refresh-state.json',
              'NoncurrentVersionExpiration': {'NoncurrentDays': 1, 'NewerNoncurrentVersions': 3}},
             {'Id': 'stock-refresh-status-old-versions-one-day', 'Status': 'Enabled', 'Prefix': 'collector/refresh-status.json',
@@ -74,9 +80,9 @@ resources = {
             'Version': '2012-10-17', 'Statement': [
                 {'Effect': 'Allow', 'Action': ['cognito-idp:AdminInitiateAuth'], 'Resource': get('UserPool', 'Arn')},
                 {'Effect': 'Allow', 'Action': ['s3:GetObject'], 'Resource': sub('${DataBucket.Arn}/data/*')},
-                {'Effect': 'Allow', 'Action': ['s3:GetObject'], 'Resource': sub('${DataBucket.Arn}/collector/chips/raw/*')},
                 {'Effect': 'Allow', 'Action': ['logs:CreateLogStream', 'logs:PutLogEvents'],
                  'Resource': sub('arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/stock-auth-api:*')},
+                {'Effect': 'Allow', 'Action': ['s3:GetObject'], 'Resource': sub('${DataBucket.Arn}/collector/chips/raw/*')},
                 {'Effect': 'Allow', 'Action': ['s3:PutObject'], 'Resource': sub('${DataBucket.Arn}/data/golden-workbench/annotations/*.json')},
             ]}}],
     }},
@@ -128,5 +134,5 @@ template = {'AWSTemplateFormatVersion': '2010-09-09', 'Description': 'Private St
 if __name__ == '__main__':
     template = add_access_logs(template)
     destination = Path(__file__).with_name('template.json')
-    destination.write_text(json.dumps(template, ensure_ascii=False, indent=2))
+    destination.write_text(json.dumps(template, ensure_ascii=False, separators=(',', ':')))
     print(destination)

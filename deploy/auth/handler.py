@@ -1,12 +1,14 @@
 """Cognito sessions and private stock data. Never log requests or credentials."""
 import base64
 import gzip
+import hashlib
 import io
 import json
 import math
 import os
 import re
 import time
+import zlib
 from http.cookies import SimpleCookie
 from typing import NamedTuple, Optional
 
@@ -24,6 +26,7 @@ SESSION_SECONDS = 15 * 86400
 cognito = boto3.client('cognito-idp')
 s3 = boto3.client('s3')
 _history_store = None
+_detail_store = None
 
 
 def response(status, data, cookies=None):
@@ -105,6 +108,53 @@ def triangle_response(raw, accept_encoding):
     if len(json.dumps(result, ensure_ascii=True).encode('utf-8')) > 5900000:
         return response(413, {'error': '行情数据响应过大，请使用支持 gzip 压缩传输的客户端。'})
     return result
+
+
+def daily_snapshot(path, accept_encoding, missing):
+    """Only authenticated daily symbol requests can select a bundle member."""
+    key = path.lstrip('/')
+    directory, filename = key.rsplit('/', 1)
+    try:
+        if '/daily/' in directory and filename != 'screening.json':
+            code = filename.removesuffix('.json')
+            from backend.chips.history import ImmutableHistoryStore, read_json
+            global _detail_store
+            if _detail_store is None:
+                _detail_store = ImmutableHistoryStore(s3, max_bytes=64 * 1024 * 1024, max_entries=64)
+            dataset = directory.rsplit('/', 1)[1]
+            slot = int(hashlib.sha256(code.encode()).hexdigest(), 16) % 32
+            try:
+                bundle = read_json(_detail_store, BUCKET, f'{directory}/bundle-{slot:02d}.json')
+            except ClientError as exc:
+                # Without ListBucket a legacy generation's absent bundle can
+                # return 403. Try only the original allowlisted symbol key.
+                if exc.response['Error']['Code'] not in ('NoSuchKey', '404', 'AccessDenied', '403'):
+                    raise
+            else:
+                if (not isinstance(bundle, dict) or bundle.get('dataset_id') != dataset
+                        or not isinstance(bundle.get('details'), dict)):
+                    raise ValueError('Invalid daily bundle')
+                if code not in bundle['details']:
+                    return response(404, {'error': missing})
+                detail = bundle['details'][code]
+                service = key.split('/')[1]
+                if (not isinstance(detail, dict) or detail.get('dataset_id') != dataset
+                        or detail.get('code') != code or detail.get('schema') != f'stock.{service}.daily.stock.v1'):
+                    raise ValueError('Invalid daily detail')
+                return data_response(detail, accept_encoding)
+        raw = s3.get_object(Bucket=BUCKET, Key=key)['Body'].read()
+        fast = passthrough_gzip_response(raw, accept_encoding)
+        if fast is not None:
+            return fast
+        if raw[:2] == b'\x1f\x8b':
+            raw = gzip.decompress(raw)
+        return data_response(json.loads(raw), accept_encoding)
+    except ClientError as exc:
+        if exc.response['Error']['Code'] in ('NoSuchKey', '404'):
+            return response(404, {'error': missing})
+        raise
+    except (ValueError, OSError, EOFError, zlib.error):
+        return response(503, {'error': '服务暂时不可用，请稍后重试'})
 
 
 def cookie(name, value='', age=0):
@@ -326,38 +376,10 @@ def handle_request(event, context, issued_cookies):
                 raise
             except (ValueError, UnicodeError, OSError, EOFError):
                 return response(503, {'error': '服务暂时不可用，请稍后重试'})
-        if method == 'GET' and re.fullmatch(r'/data/trend-volume/(?:manifest\.json|[a-f0-9]{16}/(?:summary|\d{6})\.json|daily/(?:(?:manifest|status)\.json|[a-f0-9]{16}/(?:screening|\d{6})\.json))', path):
-            try:
-                obj = s3.get_object(Bucket=BUCKET, Key=path.lstrip('/'))
-                raw = obj['Body'].read()
-                fast = passthrough_gzip_response(raw, headers.get('accept-encoding', ''))
-                if fast is not None:
-                    return fast
-                if raw[:2] == b'\x1f\x8b':
-                    raw = gzip.decompress(raw)
-                return data_response(json.loads(raw), headers.get('accept-encoding', ''))
-            except ClientError as exc:
-                if exc.response['Error']['Code'] == 'NoSuchKey':
-                    return response(404, {'error': '该研究快照尚未发布'})
-                raise
-            except (ValueError, UnicodeError, OSError, EOFError):
-                return response(503, {'error': '服务暂时不可用，请稍后重试'})
-        if method == 'GET' and re.fullmatch(r'/data/golden-projection/daily/(?:(?:manifest|status)\.json|[a-f0-9]{16}/(?:screening|\d{6}|sh000001|sz399006)\.json)', path):
-            try:
-                obj = s3.get_object(Bucket=BUCKET, Key=path.lstrip('/'))
-                raw = obj['Body'].read()
-                fast = passthrough_gzip_response(raw, headers.get('accept-encoding', ''))
-                if fast is not None:
-                    return fast
-                if raw[:2] == b'\x1f\x8b':
-                    raw = gzip.decompress(raw)
-                return data_response(json.loads(raw), headers.get('accept-encoding', ''))
-            except ClientError as exc:
-                if exc.response['Error']['Code'] == 'NoSuchKey':
-                    return response(404, {'error': '每日画线结果尚未发布'})
-                raise
-            except (ValueError, UnicodeError, OSError, EOFError):
-                return response(503, {'error': '服务暂时不可用，请稍后重试'})
+        if method == 'GET' and re.fullmatch(r'/data/trend-volume/(?:manifest\.json|[a-f0-9]{16}/(?:summary|\d{6})\.json|daily/(?:(?:manifest|status)\.json|[a-f0-9]{16}/(?:screening|[0-9]{6})\.json))', path):
+            return daily_snapshot(path, headers.get('accept-encoding', ''), '该研究快照尚未发布')
+        if method == 'GET' and re.fullmatch(r'/data/golden-projection/daily/(?:(?:manifest|status)\.json|[a-f0-9]{16}/(?:screening|[0-9]{6}|sh000001|sz399006)\.json)', path):
+            return daily_snapshot(path, headers.get('accept-encoding', ''), '每日画线结果尚未发布')
         # Daily visual-review data and shared annotations stay behind the same
         # Cognito validation. Only the exact twenty symbols may be written.
         annotation = re.fullmatch(r'/data/golden-workbench/annotations/(sh000001|\d{6})\.json', path)
@@ -446,8 +468,10 @@ def handle_request(event, context, issued_cookies):
                 return data_response(value, headers.get('accept-encoding', ''))
             except ValueError as exc:
                 return response(422, {'error': '该日期筹码暂无法核实，请选择其他日期。', 'reason': str(exc)[:180]})
+            except (OSError, EOFError, zlib.error, KeyError, AttributeError, TypeError):
+                return response(503, {'error': '服务暂时不可用，请稍后重试'})
             except ClientError as exc:
-                if exc.response['Error']['Code'] == 'NoSuchKey':
+                if exc.response['Error']['Code'] in ('NoSuchKey', '404'):
                     return response(404, {'error': '该股票历史行情尚未发布'})
                 raise
         if method == 'GET' and is_chip_data_path(path):
@@ -461,9 +485,11 @@ def handle_request(event, context, issued_cookies):
                     raw = gzip.decompress(raw)
                 return data_response(json.loads(raw), headers.get('accept-encoding', ''))
             except ClientError as exc:
-                if exc.response['Error']['Code'] == 'NoSuchKey':
+                if exc.response['Error']['Code'] in ('NoSuchKey', '404'):
                     return response(404, {'error': '筹码数据尚未发布'})
                 raise
+            except (ValueError, OSError, EOFError, zlib.error):
+                return response(503, {'error': '服务暂时不可用，请稍后重试'})
         if method == 'GET' and re.fullmatch(r'/data/(manifest|stocks|collection-status|\d{4}-\d{2}-\d{2})\.json', path):
             try:
                 if re.fullmatch(r'/data/\d{4}-\d{2}-\d{2}\.json', path):

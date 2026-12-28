@@ -8,6 +8,7 @@ import urllib.error
 from unittest.mock import patch
 
 from backend.chips import ths_history
+from backend.chips.model_shards import shard_key
 from backend.chips.runner import run,session_snapshots,_calculate,implementation_identity,frame
 from backend.chips.model import prepare_eastmoney
 from backend.chips.source import Source
@@ -153,8 +154,8 @@ class CoverageRepair(unittest.TestCase):
         key=f'data/chips/daily/{old}/{STOCK["code"]}.json'
         value,etag=store.get(key);value['execution_identity']['history_adapter_sha256']='OLD_INVENTED_NORMALIZER'
         store.put(key,value,match=etag)
-        cache_key=f'collector/chips/model/{STOCK["code"]}.json'
-        cache,etag=store.get(cache_key);cache['_history_adapter_sha256']='OLD_INVENTED_NORMALIZER'
+        cache_key=shard_key(STOCK['code'])
+        cache,etag=store.get(cache_key);cache['models'][STOCK['code']]['_history_adapter_sha256']='OLD_INVENTED_NORMALIZER'
         store.put(cache_key,cache,match=etag)
         result=_calculate(store,source,STOCK,context(new,old))
         self.assertEqual(result['chip_status'],'READY')

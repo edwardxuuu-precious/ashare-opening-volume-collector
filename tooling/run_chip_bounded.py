@@ -65,7 +65,7 @@ class Metadata:
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=key)
         except Exception as exc:
-            if getattr(exc, 'response', {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'):
+            if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'):
                 return None, None
             raise
         with response['Body'] as body:
@@ -115,6 +115,7 @@ def main():
     parser.add_argument('--bucket', required=True)
     parser.add_argument('--region', default='us-east-1')
     parser.add_argument('--as-of')
+    parser.add_argument('--local-chips-dir')
     parser.add_argument('--max-minutes', type=int, default=285)
     args = parser.parse_args()
     now = datetime.now(timezone.utc)
@@ -125,6 +126,8 @@ def main():
         '--region', args.region, '--max-minutes', str(args.max_minutes)]
     if args.as_of:
         command.extend(['--as-of', args.as_of])
+    if args.local_chips_dir:
+        command.extend(['--local-chips-dir', args.local_chips_dir])
     code, timed_out, group_stopped = supervise(command, args.max_minutes)
     if timed_out:
         result = {'outcome': 'WORKER_GROUP_TIMEOUT', 'last_saved_state_untouched': True,

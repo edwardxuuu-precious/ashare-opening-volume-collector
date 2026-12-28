@@ -138,6 +138,13 @@ def metrics(items, rows, target, phase):
     explanation_required = bool(day and day >= STATUS_EXPLANATION_REQUIRED_FROM)
     explanation_pending = (explanation_coverage['specialStatusUnexplained']
                            if explanation_required else 0)
+    # A zero-volume observation proves no trade, not the reason. Only SSE and
+    # SZSE have automatic status lookups. A historical BJ explanation needs
+    # reviewed evidence; keep the gap visible without queuing a non-existent task.
+    if explanation_pending and phase != 'opening' and day < checked_at.date().isoformat():
+        blocked.update(code for code in ok if not special_status_explained(rows[code])
+                       and collect.market(code) == 'BJ'
+                       and reviewed_no_trade_evidence(code, day) is None)
     pending = missing + explanation_pending
     return dict(totalStocks=len(codes), completedStocks=len(observed), unprocessedCount=unprocessed,
         calculableCount=sum(rows.get(code, {}).get('status') == 'ok' for code in ok),
@@ -537,7 +544,7 @@ def run(args, publisher):
         publisher.publish_status(status)
         collect.write_json(root/'worker-state.json', status)
         collect.write_json(out/'run-status.json', status)
-        if final: publisher.save_checkpoint()
+        if final: publisher.save_checkpoint(refresh=status.get('outcome') != 'failed')
         last_sync = time.monotonic()
 
     try:
@@ -628,7 +635,11 @@ def run(args, publisher):
                 not refresh.complete(rows.get(code, {}), day) or
                 quote_repairable(code) or status_repairable(code)
             )]
-            if not unresolved and not active: break
+            if not unresolved and not active:
+                # The queue can drain with an unmet explanation requirement.
+                # Only a real deadline should be reported as a cutoff.
+                repair_attempts_exhausted = True
+                break
             source_cooling = not stopped and time.monotonic() < source_cooldown_until
             status['sourceCooldownSeconds'] = round(
                 max(0, source_cooldown_until-time.monotonic()), 2)
@@ -687,7 +698,7 @@ def run(args, publisher):
                 'repair_attempts_exhausted' if repair_attempts_exhausted else
                 'interrupted' if stopped else 'cutoff'),
             message=('开盘量预采完成；15:30 开始下载全天量' if phase=='opening' else '目标交易日数据已补齐') if complete else (
-                '目标开盘量连续相同观测后仍缺失，已保存断点并停止该项自动补采；待精确新证据复核' if source_held else
+                '已保存断点并暂停自动补采，待核验目标日开盘量或无交易原因的确切证据' if source_held else
                 '上游连续拒绝请求，已保存断点并等待新 runner 接力' if source_throttled else
                 '所有剩余项尚未到期，已保存断点并等待下一轮到期补采' if retry_deferred else
                 '本轮证据核查已尝试且无其他可执行项，断点已保存' if repair_attempts_exhausted else

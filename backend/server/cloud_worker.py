@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'server'))
 from publisher_state import PublisherState, canonical, digest_bytes, file_digest, semantic_digest, checkpoint_digest
+from publisher_state import refresh_checkpoint_digest
 from retention import six_month_start, accumulated_manifest
 from download_only import POLICY
 from reconciliation import (PRICE_FIELDS, PRICE_SCHEMA_VERSION, price_counts,
@@ -269,12 +270,16 @@ class Publisher:
         """Published dates accumulate permanently; only local working caches may shrink."""
         return None
 
-    def save_checkpoint(self):
+    def save_checkpoint(self, *, refresh=False):
         import gzip, tarfile
         archive = self.out.parent / 'checkpoint.tar.gz'
         digest, members = checkpoint_digest(self.out)
         receipt = self.receipt('collector/checkpoint.tar.gz')
-        if receipt and receipt.get('semantic') == digest:
+        # Keep the raw member digest for archive integrity. A refresh may
+        # update only telemetry, even though its exact member bytes changed.
+        recovery = refresh_checkpoint_digest(self.out, members) if refresh else None
+        if receipt and (receipt.get('semantic') == digest or
+                        (recovery is not None and receipt.get('refreshDigest') == recovery)):
             self.metrics['skippedObjects'] += 1
             return False
         with archive.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as zipped:
@@ -294,7 +299,7 @@ class Publisher:
         self.client.upload_file(str(archive), self.bucket, 'collector/checkpoint.tar.gz',
             ExtraArgs={'ServerSideEncryption':'AES256', 'Metadata':{'sha256': archive_digest, 'content-sha256': digest}})
         self._verify_remote_hash('collector/checkpoint.tar.gz', archive_digest)
-        self.state.record('collector/checkpoint.tar.gz', archive_digest, digest)
+        self.state.record('collector/checkpoint.tar.gz', archive_digest, digest, refresh_digest=recovery)
         self.verified.add('collector/checkpoint.tar.gz')
         self.metrics['checkpointUploads'] += 1
         self.metrics['uploadedBytes'] += archive.stat().st_size

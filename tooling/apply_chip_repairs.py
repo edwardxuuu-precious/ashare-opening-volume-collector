@@ -20,6 +20,8 @@ sys.path[:0]=[str(root),str(root/'tooling')]
 from aws_stock import verify_account
 from github_stock import request
 from backend.chips.runner import Storage,frame,implementation_identity
+from backend.chips.model_shards import ModelShard,grouped
+from backend.chips.raw_cache import bind_cache
 from backend.chips.listing import verified_current
 
 
@@ -97,30 +99,33 @@ def main():
                 own();store.put(membership_key,membership,new=True,compressed=True)
             elif prior_membership['stocks_sha256']!=membership['stocks_sha256']:
                 raise RuntimeError('Official membership input conflicts with existing reconciliation')
-        for code,bundle,raw in candidates:
-            own()
-            row,value=frame(stocks[code],raw,bundle['receipt'],state['days'],state['pools'],args.dataset,state.get('actual_limits'))
-            next_state=value.pop('_model_state',None)
-            if row['chip_status']!='READY' or not next_state:raise RuntimeError('Prepared source no longer computes: '+code)
-            cache_key=f'collector/chips/model/{code}.json'
-            cached,cache_etag=store.get(cache_key)
-            if cached and (cached['last_date']>state['as_of']
-                or (cached.get('_calculated_as_of') or cached['last_date'])>state['as_of']):
-                raise RuntimeError('Refusing to replace a newer model cache: '+code)
-            raw_key=f'collector/chips/raw/repair-{state["as_of"]}/{code}-{bundle["receipt"]["sha256"][:16]}.json'
-            saved,_=store.get(raw_key)
-            if saved is None:
-                own();store.put(raw_key,{'receipt':bundle['receipt'],'raw_base64':bundle['raw_base64']},new=True,compressed=True)
-            elif saved['receipt']['sha256']!=bundle['receipt']['sha256']:
-                raise RuntimeError('Prepared source key conflict: '+code)
-            decoded=json.loads(raw)
-            next_state.update(_source_history=decoded['data']['klines'],_source_provider=bundle['receipt']['provider'],
-                _source_bundle_sha256=bundle['receipt']['sha256'],_source_raw_key=raw_key,
-                _model_code_sha256=identity['files']['model.py'],_history_adapter_sha256=identity['history_adapter_sha256'],
-                _confirmed_no_trade_sessions=decoded.get('confirmed_no_trade_sessions',[]),_calculated_as_of=state['as_of'])
-            own();store.put(cache_key,next_state,match=cache_etag,new=cache_etag is None,compressed=True)
-            applied.append(code)
-            lease_etag=store.put('collector/chips/lease.json',{'owner':owner,'expires':time.time()+600},match=lease_etag)
+        for number,members in grouped(candidates,lambda item:item[0]):
+            shard=ModelShard(store,number)
+            for code,bundle,raw in members:
+                own()
+                row,value=frame(stocks[code],raw,bundle['receipt'],state['days'],state['pools'],args.dataset,state.get('actual_limits'))
+                next_state=value.pop('_model_state',None)
+                if row['chip_status']!='READY' or not next_state:raise RuntimeError('Prepared source no longer computes: '+code)
+                cached=shard.get(code)
+                if cached and (cached['last_date']>state['as_of']
+                    or (cached.get('_calculated_as_of') or cached['last_date'])>state['as_of']):
+                    raise RuntimeError('Refusing to replace a newer model cache: '+code)
+                raw_key=f'collector/chips/raw/repair-{state["as_of"]}/{code}-{bundle["receipt"]["sha256"][:16]}.json'
+                saved,_=store.get(raw_key)
+                if saved is None:
+                    own();store.put(raw_key,{'receipt':bundle['receipt'],'raw_base64':bundle['raw_base64']},new=True,compressed=True)
+                elif saved['receipt']['sha256']!=bundle['receipt']['sha256']:
+                    raise RuntimeError('Prepared source key conflict: '+code)
+                decoded=json.loads(raw)
+                next_state.update(_source_history=decoded['data']['klines'],_source_provider=bundle['receipt']['provider'],
+                    _source_bundle_sha256=bundle['receipt']['sha256'],_source_raw_key=raw_key,
+                    _model_code_sha256=identity['model_implementation_sha256'],_history_adapter_sha256=identity['history_adapter_sha256'],
+                    _confirmed_no_trade_sessions=decoded.get('confirmed_no_trade_sessions',[]),_calculated_as_of=state['as_of'])
+                bind_cache(next_state,raw,bundle['receipt'])
+                shard.update(code,next_state)
+                applied.append(code)
+                lease_etag=store.put('collector/chips/lease.json',{'owner':owner,'expires':time.time()+600},match=lease_etag)
+            shard.flush(own)
     finally:
         observed,observed_etag=store.get('collector/chips/lease.json')
         if observed and observed['owner']==owner:

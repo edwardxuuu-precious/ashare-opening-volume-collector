@@ -1,4 +1,4 @@
-"""Reserve the concentration tail within the existing 310-minute job."""
+"""Keep source and concentration within 310 minutes, before the two 20-minute readers."""
 from __future__ import annotations
 
 import argparse
