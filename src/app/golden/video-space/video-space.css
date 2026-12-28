@@ -297,7 +297,80 @@
 .vs-chart svg {
   display: block;
   width: 100%;
-  height: 340px;
+  height: 430px;
+}
+.vs-chart-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+.vs-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+.vs-check input {
+  width: auto;
+  padding: 0;
+  margin: 0;
+}
+.vs-rising-note {
+  display: block;
+  margin: 10px 0 14px;
+  padding: 10px 14px;
+  background: #edf7f5;
+  border: 1px solid #b6ddd6;
+  border-left: 3px solid #1f7a6e;
+  color: #164e47;
+  font-size: 12px;
+}
+.vs-signal-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+.vs-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-sidebar);
+  color: var(--ui-text);
+  font-variant-numeric: tabular-nums;
+}
+.vs-pill-accent {
+  background: #eaf2fd;
+  border-color: #bfd6f6;
+  color: #1f56a0;
+}
+.vs-pill-good {
+  background: #ebf7f2;
+  border-color: #b7e2cf;
+  color: #166549;
+}
+.vs-pill-warn {
+  background: #fff7e6;
+  border-color: #ebd39a;
+  color: #855814;
+}
+.vs-pill-surge {
+  background: #f5ecff;
+  border-color: #d7b8f8;
+  color: #6b21a8;
+}
+.vs-pill-muted {
+  color: var(--ui-muted);
+}
+.vs-pill-neutral {
+  background: var(--ui-background);
 }
 .vs-chart figcaption,
 .vs-chart p {

@@ -16,6 +16,8 @@ import {
   observeVideoDay,
   observeAutomaticVideoDay,
   observeVideoLayers,
+  analyzeDayStructure,
+  computeVolumeMetrics,
   boundaryAt,
   scenariosForSymbol,
   resolveSymbolName,
@@ -250,6 +252,10 @@ function Observation({
   overlays,
   parent,
   rootContext,
+  showPercentLines,
+  onTogglePercentLines,
+  showFibLines,
+  onToggleFibLines,
 }: {
   parent: VideoObservation | null;
   rootContext: VideoObservation | null;
@@ -263,13 +269,38 @@ function Observation({
     style: 'comparison' | 'parent' | 'root' | 'fixed' | 'retained';
     observation: Extract<VideoObservation, { kind: 'ready' }>;
   }[];
+  showPercentLines: boolean;
+  onTogglePercentLines: () => void;
+  showFibLines: boolean;
+  onToggleFibLines: () => void;
 }) {
   const o = observation,
     lines = o.spaceLines.some((l) => l.k === o.reference.k)
       ? o.spaceLines
       : [o.reference, ...o.spaceLines];
+  const structure = analyzeDayStructure(o);
+  const volume = computeVolumeMetrics(stock.history, o.date);
+  const volBadgeText =
+    volume.signal === 'SURGE_3X'
+      ? '≥3× 巨量异动'
+      : volume.signal === 'SURGE_2X'
+        ? '≥2× 倍量异动'
+        : volume.signal === 'EXPAND_1_2X'
+          ? '≥1.2× 关键放量'
+          : volume.signal === 'SHRINK_1_2X'
+            ? '≤0.83× 关键缩量'
+            : volume.gentleExpand
+              ? '近5日温和放量'
+              : '常规量能';
   return (
     <>
+      {o.risingExtended && (
+        <output className="vs-rising-note">
+          <strong>上涨延展态</strong> · 原根平台已于 {o.risingExtended.retiredAt}{' '}
+          向上突破退役；在新高平台确认前，继续沿原大格向负 k 延展（B(-1) 1楼顶 / B(-2)
+          2楼顶 / B(-3) 3楼顶 为“盖三层楼”参考）。
+        </output>
+      )}
       <div className="vs-quote">
         <h2>
           {o.date} <small>已保存日线 · 非实时</small>
@@ -287,6 +318,41 @@ function Observation({
             </div>
           ))}
         </dl>
+        <div className="vs-signal-strip" aria-label="当日空间与量能结构">
+          <span
+            className={`vs-pill ${structure.isEffectiveK ? 'vs-pill-accent' : 'vs-pill-warn'}`}
+          >
+            {structure.isEffectiveK ? '有效K（触/跨线）' : '无效K（悬浮区·不盲补）'}
+          </span>
+          <span
+            className={`vs-pill ${structure.amplitudeClass === 'WIDE' ? 'vs-pill-good' : 'vs-pill-muted'}`}
+          >
+            单格振幅 {structure.rulerAmplitudePct.toFixed(1)}% ·{' '}
+            {structure.amplitudeClass === 'WIDE' ? '≥10%优选' : '<10%窄幅'}
+          </span>
+          <span className="vs-pill vs-pill-neutral">{structure.floorLabel}</span>
+          <span
+            className={`vs-pill ${
+              volume.signal === 'SURGE_3X' || volume.signal === 'SURGE_2X'
+                ? 'vs-pill-surge'
+                : volume.signal === 'EXPAND_1_2X' || volume.gentleExpand
+                  ? 'vs-pill-accent'
+                  : 'vs-pill-neutral'
+            }`}
+          >
+            量比 昨{volume.ratio1d !== null ? `${volume.ratio1d.toFixed(2)}×` : '—'} ·
+            5日均{volume.ratioMa5 !== null ? `${volume.ratioMa5.toFixed(2)}×` : '—'} ·{' '}
+            {volBadgeText}
+            {volume.gentleExpand &&
+            volume.signal !== 'NORMAL' &&
+            volume.signal !== 'UNKNOWN'
+              ? ' · 5日温和放量'
+              : ''}
+          </span>
+          <span className="vs-pill vs-pill-neutral">
+            开收：{structure.openConfirmLabel} · {structure.pokeStatus}
+          </span>
+        </div>
       </div>
       <section
         className="vs-reference"
@@ -349,19 +415,39 @@ function Observation({
       </section>
       <div className="vs-chart-control">
         <span>相关空间 · 同一原尺 · LOG</span>
-        <button onClick={onExpand} aria-pressed={expanded}>
-          {expanded
-            ? '聚焦相关空间'
-            : o.location.upper.k < 0
-              ? '展开120根与多格标尺'
-              : '展开120根与0至6标尺'}
-        </button>
+        <div className="vs-chart-toggles">
+          <label className="vs-check">
+            <input
+              type="checkbox"
+              checked={showPercentLines}
+              onChange={onTogglePercentLines}
+            />
+            25/33.3/66.6/75%细线
+          </label>
+          <label className="vs-check">
+            <input
+              type="checkbox"
+              checked={showFibLines}
+              onChange={onToggleFibLines}
+            />
+            38.2/61.8%黄金线
+          </label>
+          <button onClick={onExpand} aria-pressed={expanded}>
+            {expanded
+              ? '聚焦相关空间'
+              : o.location.upper.k < 0
+                ? '展开120根与多格标尺'
+                : '展开120根与0至6标尺'}
+          </button>
+        </div>
       </div>
       <VideoSpaceChart
         stock={stock}
         observation={o}
         expanded={expanded}
         overlays={overlays}
+        showPercentLines={showPercentLines}
+        showFibLines={showFibLines}
       />
       <h3>同线开收核对</h3>
       <LineTable
@@ -975,7 +1061,16 @@ function RuleEvidence({ layers }: { layers: LayerResult }) {
         k 向上延展，可随时切回自动平台、手动分层或固定基线（如有）对照。
       </p>
       {state.kind === 'pending' ? (
-        <p>{state.reason}</p>
+        layers.observation.kind === 'ready' &&
+        layers.observation.risingExtended ? (
+          <p>
+            原根平台已于 {layers.observation.risingExtended.retiredAt}{' '}
+            向上突破退役；在新高平台确认前，已自动切入上涨延展态，继续沿原大格向负
+            k（B(-1) 1楼顶 / B(-2) 2楼顶 / B(-3) 3楼顶）延展观察。
+          </p>
+        ) : (
+          <p>{state.reason}</p>
+        )
       ) : (
         <>
           <dl>
@@ -1080,11 +1175,44 @@ export default function VideoSpacePage() {
     ),
     [fixedK, setFixedK] = useState('1'),
     [expanded, setExpanded] = useState(false),
+    [showPercentLines, setShowPercentLines] = useState(false),
+    [showFibLines, setShowFibLines] = useState(false),
     [rulerMode, setRulerMode] = useState<'fixed' | 'auto' | 'layers' | 'rule'>(
       'rule',
     ),
     [parentId, setParentId] = useState('CURRENT_ROOT'),
     [scale, setScale] = useState<'PARENT' | 'HALF'>('PARENT');
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const raw = new URLSearchParams(window.location.search).get('code')?.trim();
+    if (!raw) return;
+    const normalized = raw.toLowerCase();
+    const target =
+      normalized === 'sh000001' || normalized === 'sz399006'
+        ? normalized
+        : /^\d{6}$/.test(raw)
+          ? raw
+          : null;
+    if (!target || target === '300502') return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const nextScenarios = scenariosForSymbol(target);
+      setLoads((old) => ({
+        ...old,
+        [target]: { kind: 'loading', previous: saved(old[target]) },
+      }));
+      setCode(target);
+      setScenarioId(
+        nextScenarios.find((s) => s.primary)?.id ?? nextScenarios[0]?.id ?? '',
+      );
+      if (!nextScenarios.length) setRulerMode('rule');
+      setDate('');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     void loadStockCatalog({ signal: controller.signal })
@@ -1332,6 +1460,7 @@ export default function VideoSpacePage() {
         dateLabel="实际数据日"
         modeLabel="规则回放 · 指数/ETF/全A股 · 非实时"
       >
+        <SiteLink href="/sectors">板块广度</SiteLink>
         <SiteLink href="/golden/daily">每日画线</SiteLink>
         <SiteLink href="/golden">人工核对</SiteLink>
       </WorkbenchPageBar>
@@ -1732,6 +1861,10 @@ export default function VideoSpacePage() {
               overlays={overlays}
               parent={layered ? (layers?.parent ?? null) : null}
               rootContext={layered ? (layers?.rootContext ?? null) : null}
+              showPercentLines={showPercentLines}
+              onTogglePercentLines={() => setShowPercentLines((v) => !v)}
+              showFibLines={showFibLines}
+              onToggleFibLines={() => setShowFibLines((v) => !v)}
             />
           )}
           {stock && (
@@ -1773,7 +1906,11 @@ export default function VideoSpacePage() {
               {stock?.dataset ?? '待核'}；来源{' '}
               {stock?.provider === 'BAOSTOCK_INDEX'
                 ? 'BAOSTOCK_INDEX / INDEX_NOT_ADJUSTED'
-                : 'THS_UNADJUSTED / 00_UNADJUSTED'}
+                : stock?.provider === 'EASTMONEY_UNADJUSTED'
+                  ? 'EASTMONEY / fqt=0 不复权'
+                  : stock?.provider === 'BAOSTOCK_UNADJUSTED'
+                    ? 'BAOSTOCK / adjustflag=3 不复权'
+                    : 'THS_UNADJUSTED / 00_UNADJUSTED'}
               ；规则 {VIDEO_RULE_VERSION}
               。未把客户端日期当行情日期。
             </p>

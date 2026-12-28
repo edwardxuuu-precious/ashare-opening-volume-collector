@@ -296,17 +296,22 @@ export type VideoManifest = {
   readonly sourceDataset: string;
   readonly asOf: string;
 };
+export type VideoProvider =
+  | 'THS_UNADJUSTED'
+  | 'EASTMONEY_UNADJUSTED'
+  | 'BAOSTOCK_UNADJUSTED'
+  | 'BAOSTOCK_INDEX';
 type Frame = VideoManifest & {
   readonly code: string;
   readonly history: readonly VideoBar[];
   readonly sourceSha: string;
-  readonly provider: 'THS_UNADJUSTED' | 'BAOSTOCK_INDEX';
+  readonly provider: VideoProvider;
 };
 export type VerifiedVideoStock = {
   readonly code: string;
   readonly name?: string;
   readonly symbolKind?: VideoSymbolKind;
-  readonly provider?: 'THS_UNADJUSTED' | 'BAOSTOCK_INDEX';
+  readonly provider?: VideoProvider;
   readonly asOf: string;
   readonly dataset: string;
   readonly sourceDataset: string;
@@ -403,7 +408,41 @@ export type VideoObservation =
         readonly close: string;
       } | null;
       readonly spaceLines: readonly LineObservation[];
+      readonly risingExtended?: {
+        readonly retiredAt: string;
+        readonly rootId: string;
+        readonly previousMainId: string;
+      };
     };
+
+export type VolumeSignal =
+  | 'SURGE_3X'
+  | 'SURGE_2X'
+  | 'EXPAND_1_2X'
+  | 'SHRINK_1_2X'
+  | 'NORMAL'
+  | 'UNKNOWN';
+
+export type VolumeMetrics = {
+  readonly date: string;
+  readonly volume: number;
+  readonly prevVolume: number | null;
+  readonly ratio1d: number | null;
+  readonly ma5Volume: number | null;
+  readonly ratioMa5: number | null;
+  readonly ratio5d5d: number | null;
+  readonly signal: VolumeSignal;
+  readonly gentleExpand: boolean;
+};
+
+export type DayStructureReadout = {
+  readonly isEffectiveK: boolean;
+  readonly rulerAmplitudePct: number;
+  readonly amplitudeClass: 'WIDE' | 'NARROW';
+  readonly floorLabel: string;
+  readonly openConfirmLabel: string;
+  readonly pokeStatus: string;
+};
 
 function object(value: unknown): Record<string, unknown> {
   if (!isObject(value)) throw Error('数据对象缺失，待核。');
@@ -479,7 +518,11 @@ export function parseStockCatalog(value: unknown): readonly StockCatalogItem[] {
   }
   return rows;
 }
-function parseHistoryBars(value: unknown, expectedAsOf: string): readonly VideoBar[] {
+function parseHistoryBars(
+  value: unknown,
+  expectedAsOf: string,
+  allowEarlierEnd = false,
+): readonly VideoBar[] {
   if (!Array.isArray(value) || !value.length)
     throw Error('日线缺失，待核。');
   const history = value.map((raw: unknown): VideoBar => {
@@ -500,12 +543,58 @@ function parseHistoryBars(value: unknown, expectedAsOf: string): readonly VideoB
       throw Error('OHLC范围不一致，待核。');
     return bar;
   });
+  const lastDate = history.at(-1)?.date ?? '';
+  const endMismatch = allowEarlierEnd
+    ? lastDate > expectedAsOf
+    : lastDate !== expectedAsOf;
   if (
     history.some((b, i) => i > 0 && b.date <= history[i - 1].date) ||
-    history.at(-1)?.date !== expectedAsOf
+    endMismatch
   )
     throw Error('日线日期重复、倒序或末日不一致，待核。');
   return history;
+}
+export function parseMarketStockFrame(
+  value: unknown,
+  code: string,
+  expected: VideoManifest,
+): Frame {
+  const v = object(value),
+    source = object(v.source);
+  if (
+    v.schema !== 'stock.chips.market.stock.v1' ||
+    v.security_id !== code ||
+    v.dataset_id !== expected.dataset ||
+    v.as_of !== expected.asOf
+  )
+    throw Error('股票、数据格式、批次或日期不一致，待核。');
+  const rawProvider = typeof source.provider === 'string' ? source.provider : '';
+  const rawUrl = typeof source.url === 'string' ? source.url : '';
+  let provider: VideoProvider | null = null;
+  if (
+    rawProvider === 'THS_UNADJUSTED' &&
+    source.adjustment === '00_UNADJUSTED' &&
+    rawUrl === `https://d.10jqka.com.cn/v6/line/hs_${code}/00/last10000.js`
+  ) {
+    provider = 'THS_UNADJUSTED';
+  } else if (
+    rawProvider === 'EASTMONEY' &&
+    rawUrl.includes('fqt=0') &&
+    rawUrl.includes(code)
+  ) {
+    provider = 'EASTMONEY_UNADJUSTED';
+  } else if (rawProvider.startsWith('BAOSTOCK') && source.adjustflag === '3') {
+    provider = 'BAOSTOCK_UNADJUSTED';
+  }
+  if (!provider) throw Error('不复权行情来源未核验，待核。');
+  const history = parseHistoryBars(v.history, expected.asOf, true);
+  return {
+    ...expected,
+    code,
+    history,
+    provider,
+    sourceSha: sha(source.sha256),
+  };
 }
 export function parseVideoFrame(
   value: unknown,
@@ -885,13 +974,13 @@ export function verifyExtendedStock({
   manifest: VideoManifest;
 }): VerifiedVideoStock {
   if (!/^\d{6}$/.test(code)) throw Error('股票代码格式无效，请输入 6 位 A 股代码。');
-  const latest = parseVideoFrame(latestInput, code, manifest);
+  const latest = parseMarketStockFrame(latestInput, code, manifest);
   return {
     code,
     name: name || resolveSymbolName(code),
     symbolKind: 'stock',
-    provider: 'THS_UNADJUSTED',
-    asOf: latest.asOf,
+    provider: latest.provider,
+    asOf: latest.history.at(-1)?.date ?? latest.asOf,
     dataset: latest.dataset,
     sourceDataset: latest.sourceDataset,
     frozen: null,
@@ -1040,10 +1129,162 @@ export async function loadVideoSpace(
 export function boundaryAt(ruler: SpaceRuler, k: number): number {
   return ruler.H * Math.pow(ruler.L / ruler.H, k);
 }
-function coordinate(ruler: SpaceRuler, price: number): number {
+export function coordinateAt(ruler: SpaceRuler, price: number): number {
   return Math.log(price / ruler.H) / Math.log(ruler.L / ruler.H);
 }
+function coordinate(ruler: SpaceRuler, price: number): number {
+  return coordinateAt(ruler, price);
+}
 const EPS = 1e-10;
+export function isBarEffectiveK(
+  bar: Pick<VideoBar, 'high' | 'low'>,
+  ruler: SpaceRuler,
+  bandPercent = 0.5,
+): boolean {
+  const high = Number(bar.high);
+  const low = Number(bar.low);
+  if (
+    !(high > 0 && low > 0 && high >= low && ruler.H > ruler.L && ruler.L > 0)
+  )
+    return false;
+  const band = bandPercent / 100;
+  const uMin = coordinate(ruler, high / (1 - band));
+  const uMax = coordinate(ruler, low / (1 + band));
+  return Math.ceil(uMin * 2 - EPS) <= Math.floor(uMax * 2 + EPS);
+}
+export function computeVolumeMetrics(
+  history: readonly VideoBar[],
+  selectedDate: string,
+): VolumeMetrics {
+  const index = history.findIndex((b) => b.date === selectedDate);
+  if (index < 0)
+    return {
+      date: selectedDate,
+      volume: 0,
+      prevVolume: null,
+      ratio1d: null,
+      ma5Volume: null,
+      ratioMa5: null,
+      ratio5d5d: null,
+      signal: 'UNKNOWN',
+      gentleExpand: false,
+    };
+  const volume = Number(history[index].volume_shares);
+  const prevVolume = index > 0 ? Number(history[index - 1].volume_shares) : null;
+  const ratio1d =
+    prevVolume !== null && prevVolume > 0 && Number.isFinite(volume)
+      ? volume / prevVolume
+      : null;
+  let ma5Volume: number | null = null;
+  if (index >= 5) {
+    let sum = 0;
+    for (let i = index - 5; i < index; i++) sum += Number(history[i].volume_shares);
+    ma5Volume = sum / 5;
+  }
+  const ratioMa5 =
+    ma5Volume !== null && ma5Volume > 0 && Number.isFinite(volume)
+      ? volume / ma5Volume
+      : null;
+  let ratio5d5d: number | null = null;
+  if (index >= 9) {
+    let recent5 = 0;
+    let prior5 = 0;
+    for (let i = index - 4; i <= index; i++)
+      recent5 += Number(history[i].volume_shares);
+    for (let i = index - 9; i <= index - 5; i++)
+      prior5 += Number(history[i].volume_shares);
+    if (prior5 > 0) ratio5d5d = recent5 / prior5;
+  }
+  let signal: VolumeSignal = 'UNKNOWN';
+  if (ratio1d !== null) {
+    if (ratio1d >= 3) signal = 'SURGE_3X';
+    else if (ratio1d >= 2) signal = 'SURGE_2X';
+    else if (ratio1d >= 1.2) signal = 'EXPAND_1_2X';
+    else if (ratio1d <= 1 / 1.2) signal = 'SHRINK_1_2X';
+    else signal = 'NORMAL';
+  }
+  let maxRecent3Ratio = 0;
+  for (let i = Math.max(1, index - 2); i <= index; i++) {
+    const pv = Number(history[i - 1].volume_shares);
+    if (pv > 0)
+      maxRecent3Ratio = Math.max(
+        maxRecent3Ratio,
+        Number(history[i].volume_shares) / pv,
+      );
+  }
+  const gentleExpand =
+    ratio5d5d !== null &&
+    ratio5d5d >= 1.25 &&
+    ratio1d !== null &&
+    ratio1d >= 0.9 &&
+    maxRecent3Ratio < 3;
+  return {
+    date: selectedDate,
+    volume,
+    prevVolume,
+    ratio1d,
+    ma5Volume,
+    ratioMa5,
+    ratio5d5d,
+    signal,
+    gentleExpand,
+  };
+}
+export function analyzeDayStructure(
+  observation: Extract<VideoObservation, { kind: 'ready' }>,
+): DayStructureReadout {
+  const isEffectiveK = isBarEffectiveK(observation.bar, observation.ruler);
+  const rulerAmplitudePct = (observation.ruler.H / observation.ruler.L - 1) * 100;
+  const amplitudeClass = rulerAmplitudePct >= 10 ? 'WIDE' : 'NARROW';
+  const upperK = observation.location.upper.k;
+  const floorLabel =
+    observation.source.kind === 'HALF'
+      ? `半格 S(${upperK})–S(${observation.location.lower.k})`
+      : upperK <= -3
+        ? `3楼顶上方（B(${upperK})）`
+        : upperK === -2
+          ? '2–3楼区间（上延展）'
+          : upperK === -1
+            ? '1–2楼区间（突破箱顶）'
+            : upperK === 0
+              ? '基准箱体（0–1层）'
+              : `下行第 ${upperK} 格`;
+  const ref = observation.reference;
+  let openConfirmLabel = '精确落线（待T+1开盘确认）';
+  if (ref.open.side === 'ABOVE' && ref.close.side === 'ABOVE') {
+    openConfirmLabel =
+      observation.previous &&
+      Number(observation.bar.open) < Number(observation.previous.close)
+        ? '低开线上·站稳收高（回踩确认）'
+        : '线上开·线上收（站稳确认）';
+  } else if (ref.open.side === 'ABOVE' && ref.close.side === 'BELOW') {
+    openConfirmLabel = '线上开·线下收（防冲高回落）';
+  } else if (ref.open.side === 'BELOW' && ref.close.side === 'ABOVE') {
+    openConfirmLabel = '线下开·反拉线上（等T+1线上开）';
+  } else if (ref.open.side === 'BELOW' && ref.close.side === 'BELOW') {
+    openConfirmLabel = '线下开·线下收（弱势未稳）';
+  }
+  let pokeStatus = isEffectiveK ? '有效K（触线/跨线）' : '悬浮区（无效K·不盲补）';
+  if (ref.close.side === 'BELOW' && Number(observation.bar.high) > ref.price * 1.002)
+    pokeStatus = '上影刺线回落（防诱多）';
+  else if (
+    ref.close.side === 'ABOVE' &&
+    Number(observation.bar.low) < ref.price * 0.998
+  )
+    pokeStatus = '下影探线收回（回踩测试）';
+  else if (ref.close.side === 'ABOVE' && ref.close.inBand)
+    pokeStatus = '刚冒尖贴线（等T+1线上开确认）';
+  else if (ref.close.side === 'BELOW' && ref.close.inBand)
+    pokeStatus = '压在下方贴线（正触线未冒尖）';
+  return {
+    isEffectiveK,
+    rulerAmplitudePct,
+    amplitudeClass,
+    floorLabel,
+    openConfirmLabel,
+    pokeStatus,
+  };
+}
 function line(ruler: SpaceRuler, k: number): SpaceLine {
   return { k, price: boundaryAt(ruler, k) };
 }
@@ -1317,7 +1558,32 @@ export function observeVideoLayers(
         ? selected.current.scale
         : 'PARENT'
       : layer.scale;
-  const id = parentId === 'CURRENT_ROOT' ? current?.id : parentId;
+  let effectiveId = parentId === 'CURRENT_ROOT' ? current?.id : parentId;
+  let risingExtendedInfo:
+    | {
+        readonly retiredAt: string;
+        readonly rootId: string;
+        readonly previousMainId: string;
+      }
+    | undefined;
+  if ('kind' in layer && selected?.kind === 'pending' && history) {
+    const lastRetired = selected.events.findLast((e) => e.kind === 'RETIRED');
+    const lastKept = selected.kept.at(-1);
+    const dayBar = history.find((b) => b.date === date);
+    if (lastRetired && lastKept && dayBar) {
+      const retiredRoot = versions.find((v) => v.id === lastRetired.rootId);
+      const floorL = Number(retiredRoot?.L.price ?? lastKept.ruler.L.price);
+      if (Number(dayBar.close) > floorL) {
+        effectiveId = lastKept.ruler.id;
+        risingExtendedInfo = {
+          retiredAt: lastRetired.knownAtClose,
+          rootId: lastRetired.rootId,
+          previousMainId: lastKept.ruler.id,
+        };
+      }
+    }
+  }
+  const id = effectiveId;
   const version = versions.find(
     (v) => v.id === id && v.activationDate && v.activationDate <= date,
   );
@@ -1377,7 +1643,11 @@ export function observeVideoLayers(
     }
     return parent;
   };
-  const parent = resolveParent(id);
+  const rawParent = resolveParent(id);
+  const parent: VideoObservation =
+    rawParent.kind === 'ready' && risingExtendedInfo
+      ? { ...rawParent, risingExtended: risingExtendedInfo }
+      : rawParent;
   const rootVersion = node
     ? versions.find((v) => v.id === node.rootId)
     : (version ?? current);

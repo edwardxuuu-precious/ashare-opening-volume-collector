@@ -23,6 +23,7 @@ const pages = {
   '/golden': () => import('../app/golden/page'),
   '/golden/daily': () => import('../app/golden/daily/page'),
   '/golden/video-space': () => import('../app/golden/video-space/page'),
+  '/sectors': () => import('../app/sectors/page'),
   '/triangles': () => import('../app/triangles/page'),
   '/cycle-bottom': () => import('../app/cycle-bottom/page'),
 } satisfies Record<SitePath, () => Promise<{ default: ComponentType }>>;
