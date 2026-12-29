@@ -55,10 +55,22 @@ function makePlatformHistory(length = 36) {
   return data;
 }
 
-test('sitePaths includes /sectors route cleanly', () => {
-  assert.ok(sitePaths.includes('/sectors'));
+test('sitePaths exposes streamlined active routes and excludes retired pages', () => {
+  assert.deepEqual([...sitePaths], [
+    '/',
+    '/sectors',
+    '/golden/video-space',
+    '/chips',
+    '/chips/calibration',
+    '/golden/daily',
+    '/opening',
+  ]);
   assert.equal(sitePagePath('/sectors'), '/sectors');
   assert.equal(sitePagePath('/sectors/'), '/sectors');
+  assert.equal(sitePagePath('/opening/'), '/opening');
+  for (const retired of ['/triangles', '/cycle-bottom', '/golden', '/trend', '/trend/research', '/concentration']) {
+    assert.equal(sitePagePath(retired), null);
+  }
 });
 
 test('default sector pools contain 82 unique verified codes and JSON export/import round-trips', () => {

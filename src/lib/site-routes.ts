@@ -1,16 +1,11 @@
 export const sitePaths = [
   '/',
+  '/sectors',
+  '/golden/video-space',
   '/chips',
   '/chips/calibration',
-  '/concentration',
-  '/trend',
-  '/trend/research',
-  '/golden',
   '/golden/daily',
-  '/golden/video-space',
-  '/sectors',
-  '/triangles',
-  '/cycle-bottom',
+  '/opening',
 ] as const;
 export type SitePath = (typeof sitePaths)[number];
 

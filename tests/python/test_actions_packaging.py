@@ -98,8 +98,8 @@ tooling/run_chip_bounded.py
 tooling/chip_workflow_budget.py
 tooling/chip_followup_guard.py
 '''.split())
-PUBLIC_WORKFLOWS = {'chips.yml', 'collector.yml', 'golden-projection.yml', 'golden.yml',
-                    'source-probe.yml', 'trend-volume.yml', 'triangles.yml', 'cycle-bottom.yml'}
+PUBLIC_WORKFLOWS = {'chips.yml', 'collector.yml', 'golden-projection.yml',
+                    'source-probe.yml', 'trend-volume.yml'}
 
 class ActionsPackagingTests(unittest.TestCase):
     def test_collector_starts_after_close_with_redundant_idempotent_runs(self):
@@ -144,7 +144,7 @@ class ActionsPackagingTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[2]
         self.assertEqual({path.name for path in (root/'.github/workflows').glob('*.yml')}, PUBLIC_WORKFLOWS)
         self.assertNotIn('backend.golden.daily',(root/'.github/workflows/chips.yml').read_text())
-        self.assertIn('backend.golden.update',(root/'.github/workflows/golden.yml').read_text())
+        self.assertNotIn('golden.yml',(root/'.github/workflows/chips.yml').read_text())
         with tempfile.TemporaryDirectory() as folder:
             out=Path(folder)/'bundle'
             manifest=build(out)
@@ -154,16 +154,13 @@ class ActionsPackagingTests(unittest.TestCase):
                                  for name in manifest for part in Path(name).parts))
             self.assertNotIn('backend/server/service.py',manifest)
             self.assertNotIn('deploy/auth/accounts.py',manifest)
-            for name in ('chips.yml', 'golden.yml', 'golden-projection.yml', 'trend-volume.yml'):
+            for name in ('chips.yml', 'golden-projection.yml', 'trend-volume.yml'):
                 self.assertIn("github.event.workflow_run.conclusion == 'success'",
                               (out/'.github/workflows'/name).read_text())
             chips = (out/'.github/workflows/chips.yml').read_text()
-            for name in ('golden.yml', 'golden-projection.yml', 'trend-volume.yml'):
-                if name == 'golden.yml':
-                    self.assertIn('uses: ./.github/workflows/' + name, chips)
-                else:
-                    self.assertNotIn('uses: ./.github/workflows/' + name, chips)
-                    self.assertIn('backend.' + Path(name).stem.replace('-', '_') + '.daily', chips)
+            for name in ('golden-projection.yml', 'trend-volume.yml'):
+                self.assertNotIn('uses: ./.github/workflows/' + name, chips)
+                self.assertIn('backend.' + Path(name).stem.replace('-', '_') + '.daily', chips)
                 child = (out/'.github/workflows'/name).read_text()
                 self.assertIn('  workflow_call:', child)
                 self.assertNotIn('  workflow_run:', child)

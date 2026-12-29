@@ -64,6 +64,12 @@
 .wb-page-actions a:hover {
   color: var(--ui-accent);
 }
+.wb-page-actions a[aria-current='page'] {
+  color: var(--ui-accent);
+  border-color: var(--ui-accent);
+  background: var(--ui-selected);
+  font-weight: 600;
+}
 .wb-date {
   display: flex;
   align-items: center;
