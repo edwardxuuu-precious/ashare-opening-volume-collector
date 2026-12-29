@@ -37,8 +37,7 @@ from test_trend_volume_daily import FakeStore, AS_OF
 ROOT = Path(__file__).resolve().parents[2]
 SWITCHES = {
     'collector.yml': 'DISABLE_DAILY_UPDATE', 'chips.yml': 'DISABLE_CHIPS_UPDATE',
-    'cycle-bottom.yml': 'DISABLE_CYCLE_BOTTOM_UPDATE', 'triangles.yml': 'DISABLE_TRIANGLE_UPDATE',
-    'golden.yml': 'DISABLE_GOLDEN_UPDATE', 'golden-projection.yml': 'DISABLE_GOLDEN_PROJECTION_UPDATE',
+    'golden-projection.yml': 'DISABLE_GOLDEN_PROJECTION_UPDATE',
     'trend-volume.yml': 'DISABLE_TREND_VOLUME_UPDATE',
 }
 DAY = '2026-12-07'
@@ -52,44 +51,37 @@ def at(stamp):
 
 
 class WorkflowCosts(unittest.TestCase):
-    def test_automatic_jobs_require_enabled_writer_and_success_or_publication(self):
+    def test_automatic_jobs_require_enabled_writer_and_success_without_job_fanout(self):
         paths = sorted((ROOT/'.github/workflows').glob('*.yml'))
         self.assertCountEqual([p.name for p in paths], package.WORKFLOWS)
+        self.assertEqual(set(package.WORKFLOWS), set(SWITCHES) | {'source-probe.yml'})
         for path in paths:
             workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
             triggers = workflow['on']
+            if path.name == 'source-probe.yml':
+                self.assertEqual(set(triggers), {'workflow_dispatch'})
+                continue
             for name, job in workflow['jobs'].items():
                 with self.subTest(workflow=path.name, job=name):
-                    needs = job.get('needs')
+                    self.assertNotIn('needs', job)
+                    self.assertNotIn('uses', job)
                     expression = job['if'].replace('== false', '== False')
-                    def permits(event, *, disabled='', conclusion='success', published='true'):
+                    def permits(event, *, disabled='', conclusion='success'):
                         return evaluate_condition(expression, {
                             'github.ref': 'refs/heads/main', 'github.event.repository.private': False,
                             'github.event_name': event, 'inputs.automatic_origin': '',
                             'github.event.workflow_run.conclusion': conclusion,
                             'github.event.workflow_run.head_branch': 'main',
                             'github.event.workflow_run.head_repository.full_name': REPO,
-                            'needs.chips.outputs.published': published,
-                            'needs.chips.outputs.source_complete': 'true',
-                            'vars.' + SWITCHES['golden.yml' if needs else path.name]: disabled,
+                            'vars.' + SWITCHES[path.name]: disabled,
                         })
-                    if needs:
-                        self.assertEqual(needs, 'chips')
-                        self.assertEqual(job['uses'], './.github/workflows/golden.yml')
-                        self.assertIn('published', workflow['jobs'][needs]['outputs'])
                     if 'schedule' in triggers:
                         self.assertTrue(permits('schedule'))
                         self.assertFalse(permits('schedule', disabled='true'))
                     if 'workflow_run' in triggers:
                         self.assertTrue(permits('workflow_run'))
                         for failed in ('failure', 'cancelled', 'skipped', 'timed_out', None):
-                            if needs:
-                                self.assertFalse(permits('workflow_run', published='false', conclusion=failed))
-                            else:
-                                self.assertFalse(permits('workflow_run', conclusion=failed))
-                        if needs:
-                            for value in ('', 'false', None):
-                                self.assertFalse(permits('workflow_run', published=value))
+                            self.assertFalse(permits('workflow_run', conclusion=failed))
 
     def test_workflow_commands_and_local_imports_are_packaged(self):
         files = set(package.SOURCES)

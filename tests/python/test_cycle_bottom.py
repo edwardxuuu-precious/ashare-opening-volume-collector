@@ -215,13 +215,9 @@ class CycleFreshnessReporting(unittest.TestCase):
                 self.assertEqual(output.called, state == 'partial')
             self.assertIn('Data completeness: **ready**', summary.read_text())
 
-    def test_workflow_preserves_once_daily_schedule_and_reports_freshness(self):
+    def test_retired_cycle_workflow_has_no_scheduled_replacement(self):
         from pathlib import Path
-        import yaml
-        root = Path(__file__).resolve().parents[2]
-        workflow = yaml.safe_load((root / '.github/workflows/cycle-bottom.yml').read_text())
-        trigger = workflow.get('on', workflow.get(True))
-        self.assertEqual(trigger['schedule'], [{'cron': '40 14 * * *'}])
-        commands = '\n'.join(step.get('run', '') for step in workflow['jobs']['cycle']['steps'])
-        self.assertIn('backend.cycle_bottom.report', commands)
-        self.assertIn('GITHUB_STEP_SUMMARY', commands)
+        workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
+        self.assertFalse((workflows / 'cycle-bottom.yml').exists())
+        for workflow in workflows.glob('*.yml'):
+            self.assertNotIn('backend.cycle_bottom.daily', workflow.read_text(), workflow.name)
