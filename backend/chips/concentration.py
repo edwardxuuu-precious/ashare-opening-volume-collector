@@ -6,7 +6,7 @@ import json
 import math
 import re
 
-from .calendar import SOURCES, sessions as calendar_sessions
+from .calendar import FIRST_DAY, SOURCES, sessions as calendar_sessions
 from .eastmoney_model import VERSION, WINDOW, calculate
 from .listing import trusted_listing
 from .model import Bar, iso_day, number
@@ -23,7 +23,7 @@ def encoded(value):
 
 
 def trailing_sessions(as_of):
-    days = calendar_sessions(as_of[:4] + '-01-01', iso_day(as_of))
+    days = calendar_sessions(FIRST_DAY, iso_day(as_of))
     if len(days) < 21 or days[-1] != as_of:
         raise ValueError('TWENTY_ONE_COMPLETED_MARKET_SESSIONS_REQUIRED')
     return days[-21:]

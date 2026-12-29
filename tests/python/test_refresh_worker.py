@@ -192,6 +192,32 @@ class RefreshWorkerTests(unittest.TestCase):
         self.assertIsNone(worker.refresh.select_target('catchup', None, [day], cache, {}, self.clock.now()))
         self.assertEqual(worker.refresh.select_target('catchup', day, [day], cache, {}, self.clock.now()), day)
 
+    def test_reviewed_bj_notice_repairs_only_the_disclosed_day(self):
+        day, code = '2026-12-07', '920023'
+        self.clock = Clock('2026-12-29T07:00:00+08:00')
+        self.codes = (code,)
+        saved = row(code, status='suspended', first15Volume=None, dailyVolume=0,
+                    ratio=None, pctChange=None, amplitude=None, **missing_prices('not_traded'),
+                    noTradeEvidence=dict(kind='explicit_zero_daily_volume', provider='sina',
+                                         date=day, symbol='bj'+code, volume=0))
+        self.write(day+'.json', dict(date=day, universeTotal=1, rows=[saved]))
+        self.assertEqual(self.run_worker(handler=worker.refresh.fetch, target=day, calendar_dates=[day]), 0)
+        self.assertEqual(len(self.pool.tasks), 1)
+        published = json.loads(self.client.objects['data/'+day+'.json'])['rows'][0]
+        notice = published['noTradeEvidence']
+        self.assertTrue(worker.valid_notice(notice, code))
+        self.assertEqual((notice['noticeId'], notice['disclosedAt'], notice['reviewedAt']),
+                         ('2026-065', '2026-12-04', '2026-12-29'))
+        self.assertEqual(notice['validatedDates'], [day])
+        self.assertEqual(notice['url'], 'https://static.cninfo.com.cn/finalpage/2026-12-04/1225710245.PDF')
+        self.assertEqual(published['specialStatus']['announcementUrl'], notice['url'])
+        self.assertIsNone(published['ratio'])
+        self.assertTrue(self.visible()['dataComplete'])
+        self.assertTrue(self.visible()['priceDataComplete'])
+        self.assertEqual(self.visible()['specialStatusUnexplained'], 0)
+        for adjacent in ('2026-12-04', '2026-12-08'):
+            self.assertIsNone(worker.reviewed_no_trade_evidence(code, adjacent))
+
     def test_only_unreviewed_historical_bj_explanation_is_held_in_mixed_markets(self):
         day = '2026-12-07'
         codes = ('920023', '600519', '000001')

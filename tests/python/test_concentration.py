@@ -86,7 +86,7 @@ class ConcentrationRules(unittest.TestCase):
         days = trailing_sessions('2026-10-30')
         self.assertEqual((len(days), days[0], days[-1]), (21, '2026-09-24', '2026-10-30'))
         self.assertNotIn('2026-10-01', days)
-        for day in ['2026-10-31', '2027-10-29']:
+        for day in ['2026-10-31', '2028-10-29']:
             with self.assertRaises(ValueError): trailing_sessions(day)
 
     def test_each_date_has_independent_window_and_future_bars_do_not_leak(self):

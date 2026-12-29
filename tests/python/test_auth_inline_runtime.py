@@ -1,5 +1,6 @@
 """Execute the CloudFormation ZipFile in a fresh interpreter, without project imports."""
 import base64
+from datetime import date
 import gzip
 import importlib
 import io
@@ -42,6 +43,10 @@ class InlineRuntime(unittest.TestCase):
         objects[legacy+'.json'] = frame
         objects[full] = {'receipt': {'sha256': frame['source']['sha256']},
                          'raw_base64': base64.b64encode(raw).decode()}
+        _, rollover, _ = fixture(end=date(2027, 1, 5))
+        rollover['dataset_id'] = SECOND
+        rollover_key = f'data/chips/daily/{SECOND}/{CODE}'
+        objects[rollover_key+'.json'] = rollover
         details = {}
         for service, code in [('trend-volume', '000001'), ('golden-projection', '000001'),
                               ('golden-projection', 'sh000001'), ('golden-projection', 'sz399006')]:
@@ -53,7 +58,7 @@ class InlineRuntime(unittest.TestCase):
                     objects[prefix+code+'.json'] = detail
                 else:
                     objects[prefix+bundle_name(code)] = dict(dataset_id=dataset, details={code: detail})
-        payload = dict(objects=objects, details=details, modules=MODULES, root=str(ROOT),
+        payload = dict(objects=objects, details=details, modules=MODULES, root=str(ROOT), rollover=rollover_key,
                        histories={legacy: [legacy_day, full],
                                   delta: [appended['history'][3]['date'], appended['source']['same_session_cached_raw_key']]})
         # Different zlib builds can produce byte-distinct but equivalent archives.
@@ -107,6 +112,10 @@ def isolated():
             response = namespace['handler'](event, None)
             assert response['statusCode'] == status, (key, response['statusCode'], response['body'][:200])
             return json.loads(response['body'])
+        rollover = request(data['rollover']+'/history/2027-01-04.json')
+        assert rollover['previous_date'] == '2026-12-31'
+        assert set(rollover['snapshots']) == {'2026-12-31', '2027-01-04'}
+        assert rollover['calendar_source'].endswith('c_20261223_10841920.shtml')
         for key, detail in data['details'].items():
             assert request(key) == detail
             request(key, 401, auth=False)

@@ -30,6 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / 'scripts'))
 import cloud_worker as worker
@@ -405,6 +406,9 @@ def merge_manifest_summaries(cache, entries, eligible_dates):
         summary = targets.setdefault(day, {}).setdefault('summary', {})
         # Preserve scheduling/attempt evidence that the published manifest does not contain.
         summary.update({key: entry[key] for key in coverage if key in entry})
+        if entry.get('priceMissing', 0) and summary.get('automaticActionableCount') == 0:
+            # A newer price gap is independent of a held explanation.
+            summary['automaticActionableCount'] = entry['priceMissing']
         if 'total' not in entry:
             if entry.get('status') == 'partial':
                 summary['dataComplete'] = False
@@ -460,6 +464,7 @@ def restore(client, bucket, root, expected_sha=None, *, minimum_universe=1000, r
         selected = None
         if phase:
             from refresh_worker import validate_cache
+            from scripts.daily_state import exchange_dates
             from scripts.refresh import select_target
             from zoneinfo import ZoneInfo
             remote_cache, _ = get_bytes(client, bucket, 'collector/refresh-state.json', 32*1024*1024, optional=True)
@@ -471,7 +476,7 @@ def restore(client, bucket, root, expected_sha=None, *, minimum_universe=1000, r
             current_cache = (strict_json((data/'refresh-state.json').read_bytes())
                              if (data/'refresh-state.json').exists() else dict(version=1, targets={}))
             legacy = strict_json((data/'daily-state.json').read_bytes()) if (data/'daily-state.json').exists() else {}
-            available_dates = calendar.get('calendarDates', calendar['tradingDates'])
+            available_dates = exchange_dates(calendar.get('calendarDates', calendar['tradingDates']))
             eligible_dates = {day for day in available_dates if day >= start or day == target_date}
             merge_manifest_summaries(current_cache, manifest['dates'], eligible_dates)
             validate_cache(current_cache)
@@ -764,6 +769,13 @@ def run(args, client, *, executor=spawn_worker, minimum_universe=1000):
     root = Path(args.root)
     if root.is_symlink() or root.resolve().is_relative_to(HERE.parents[1]):
         raise RestoreError('Runner root must be outside the checked-out repository')
+    if args.mode == 'auto' and getattr(args, 'phase', None) and not getattr(args, 'target_date', None):
+        from scripts.refresh import in_collection_window
+        if not in_collection_window(args.phase, datetime.fromisoformat(worker.now())):
+            # A delayed backup cron must not download the archive or take a lease.
+            return dict(mode=args.mode, status='no_work', outcome='no_work', noOp=True,
+                        phase=args.phase, targetDate=None, exitReason='outside_collection_window',
+                        workStarted=False, restoredDates=0, restoredCheckpoints=0)
     root.mkdir(parents=True,exist_ok=True,mode=0o700)
     lock_path = root/'.worker.lock'
     fd = os.open(lock_path,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
@@ -857,6 +869,13 @@ def run(args, client, *, executor=spawn_worker, minimum_universe=1000):
                     priceBackfillRemainingDates=len(state.get('remainingDates',[])),
                     workerExitCode=exit_code,budgetExhausted=timed_out)
             current = validate_worker_state(strict_json((root/'worker-state.json').read_bytes()))
+            if (getattr(args, 'phase', None) and exit_code == 0 and not timed_out
+                    and current.get('outcome') == 'no_work' and current.get('noOp') is True
+                    and current.get('workStarted') is False and current.get('targetDate') is None
+                    and 'dataComplete' not in current and 'openingComplete' not in current):
+                # The window may have closed during restore. Keep published state intact.
+                return dict(result, status='no_work', outcome='no_work', noOp=True, workStarted=False,
+                            phase=args.phase, targetDate=None, exitReason='no_work', workerExitCode=exit_code)
             expected_pause = bool(timed_out or (exit_code != 0 and not current.get('error')
                 and current.get('exitReason') in ('interrupted','cutoff','runner_budget_exhausted')))
             if timed_out or exit_code != 0:
@@ -1003,7 +1022,8 @@ def successful_exit(result):
     if outcome is not None:
         # A genuine no-op has no incomplete target attached. Never let a
         # stale marker hide an explicitly incomplete opening or close result.
-        if outcome == 'no_work' and (result.get('dataComplete') is False or
+        if outcome == 'no_work' and (result.get('workerExitCode') not in (None, 0) or
+                                     result.get('budgetExhausted') or result.get('dataComplete') is False or
                                      result.get('openingComplete') is False):
             return False
         return outcome in ('validated', 'completed', 'no_work')

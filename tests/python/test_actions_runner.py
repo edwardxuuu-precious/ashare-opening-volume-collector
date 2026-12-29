@@ -424,7 +424,9 @@ class ActionsExecutionTests(unittest.TestCase):
         manifest_before = self.client.objects['data/manifest.json']
         self.args.phase = 'catchup'
         executor = Mock(side_effect=AssertionError('No restored target may reach the executor'))
-        with patch.object(runner.worker, 'now', return_value='2026-09-27T07:00:00+08:00'):
+        with patch.object(runner.worker, 'now', return_value='2026-09-27T07:00:00+08:00'), \
+             patch.object(runner, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat('2026-09-27T07:00:00+08:00')
             result = runner.run(self.args, self.client, executor=executor, minimum_universe=1)
         executor.assert_not_called()
         self.assertEqual(result['outcome'], 'no_work')
@@ -445,10 +447,38 @@ class ActionsExecutionTests(unittest.TestCase):
             selected.append(options.target_date)
             self.assertTrue((Path(options.root)/'data'/f'{options.target_date}.json').exists())
             raise RuntimeError('fixture stops before source work')
-        with self.assertRaisesRegex(RuntimeError, 'fixture stops before source work'):
+        with patch.object(runner.worker, 'now', return_value='2026-09-27T07:00:00+08:00'), \
+             patch.object(runner, 'datetime', wraps=datetime) as clock, \
+             self.assertRaisesRegex(RuntimeError, 'fixture stops before source work'):
+            clock.now.return_value = datetime.fromisoformat('2026-09-27T07:00:00+08:00')
             runner.run(self.args, self.client, executor=execute, minimum_universe=1)
         self.assertEqual(selected, [DAY])
         self.assertIsNone(self.args.target_date)
+
+    def test_window_closing_during_restore_does_not_republish_stale_incomplete_target(self):
+        import refresh_worker
+        self.args.phase = 'catchup'
+        self.args.max_minutes = 20
+        self.client.set('data/collection-status.json', dict(targetDate=DAY, dataComplete=False,
+                        openingComplete=False, status='paused', dates=[DAY]))
+        before = self.client.objects.copy()
+        publisher = Mock()
+        def execute(options, log):
+            self.assertEqual(options.target_date, DAY)
+            with patch.object(refresh_worker, 'now', return_value=datetime.fromisoformat('2026-09-08T09:40:00+08:00')):
+                return refresh_worker.run(options, publisher), False
+        with patch.object(runner.worker, 'now', return_value='2026-09-08T09:39:00+08:00'), \
+             patch.object(runner, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat('2026-09-08T09:39:00+08:00')
+            result = runner.run(self.args, self.client, executor=execute, minimum_universe=1)
+        self.assertEqual(result['workerExitCode'], 0)
+        self.assertTrue(runner.successful_exit(result))
+        self.assertIsNone(result['targetDate'])
+        self.assertNotIn('dataComplete', result)
+        self.assertFalse(publisher.mock_calls)
+        self.assertEqual(self.client.objects, before)
+        self.assertNotIn(runner.ARCHIVE_KEY, [w['Key'] for w in self.client.writes])
+
     def test_timeout_sends_term_then_kill_and_waits_before_returning(self):
         process=Mock(pid=12345)
         process.wait.side_effect=[subprocess.TimeoutExpired('worker',1),subprocess.TimeoutExpired('worker',1),-9]

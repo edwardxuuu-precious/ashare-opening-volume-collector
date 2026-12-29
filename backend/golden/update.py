@@ -10,7 +10,7 @@ from .daily import PREFIX,encoded,implementation,make_case,publish_cases,read,pu
 from .watchlist import WATCHLIST
 from .anchors import validate
 from .sources import DailySources
-from backend.chips.calendar import sessions
+from backend.chips.calendar import FIRST_DAY, sessions
 
 TZ=timezone(timedelta(hours=8))
 TIMES=((15,45),(16,15),(17,15),(20,15))
@@ -21,7 +21,7 @@ LEASE_KEY=PREFIX+'update-lease.json'
 def target_session(now,requested=None):
     local=now.astimezone(TZ);today=local.date()
     end=today if (local.hour,local.minute)>=(15,30) else today-timedelta(days=1)
-    days=sessions(f'{end.year}-01-01',end.isoformat())
+    days=sessions(FIRST_DAY,end.isoformat())
     if not days:raise ValueError('NO_COMPLETED_SESSION')
     target=requested or days[-1]
     if target not in days:raise ValueError('TARGET_NOT_A_COMPLETED_SESSION')

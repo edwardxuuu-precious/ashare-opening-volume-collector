@@ -12,7 +12,7 @@ from decimal import Decimal
 from itertools import zip_longest
 from pathlib import Path
 from botocore.exceptions import BotoCoreError, ClientError
-from .calendar import SOURCES,last_ten,sessions
+from .calendar import SOURCES,YEAR_SOURCES,last_ten,sessions
 from .eastmoney_model import MODEL,compare_snapshots,estimate_snapshots,prepare_eastmoney
 from .screen import board,prefilter,apply_price_position,apply_stability,PRICE_POSITION_RULE,PRICE_FILTER_RULE,CHIP_UNCHANGED_RULE
 from .stability import classify as classify_stability,calculation_complete as stability_calculated,THRESHOLDS as STABILITY_THRESHOLDS,POLICY_METADATA as STABILITY_POLICY
@@ -1196,7 +1196,7 @@ def run(store,*,as_of,max_minutes=285,workers=4,local_chips_dir=None):
             'universe_coverage':'OFFICIAL_CURRENT_LIST_RECONCILED' if reconciled else ('SITE_CATALOG_UNVERIFIED' if catalog_only else 'VENDOR_REPORTED_TOTAL_VALIDATED'),
             'execution_identity':identity,'coefficient':2,'unchanged_threshold':None,
             'model_version':MODEL['version'],'model':MODEL,'history_window_bars':210,'golden_grid_version':GOLDEN_VERSION,
-            'generated_at':now(),'calendar_source':SOURCES[0],'calendar_sources':SOURCES,
+            'generated_at':now(),'calendar_source':YEAR_SOURCES[int(as_of[:4])][0],'calendar_sources':SOURCES,
             'scope':'Current listed SH/SZ/BJ provider universe; historical delistings not included',
             'limit_evidence':'Vendor closing-limit pool matched to exact unadjusted daily close; uncertain candidates remain UNKNOWN',
             'universe_receipts':state['universe_receipts'],'pool_receipts':state['pool_receipts'],

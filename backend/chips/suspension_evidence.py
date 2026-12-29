@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 
-from .calendar import sessions
+from .calendar import FIRST_DAY, sessions
 from ..scripts.exchange_status import (valid_exchange_evidence, parse_sse_suspensions,
                                       parse_szse_suspensions)
 
@@ -193,10 +193,9 @@ def overlay(raw,receipt,stock,asof,bundles):
         if key in identities and identities[key]!=bundle['row_sha256']:
             raise ValueError('SUSPENSION_DATED_SOURCE_CONFLICT')
         identities[key]=bundle['row_sha256'];verified.append((bundle,proof))
-    # This production calendar only certifies 2026. Never invent older sessions
-    # to satisfy the lookback bound or extend a halt across an unsupported year.
+    # Preserve the prior December within the certified lookback.
     start=max(min(observed),(day(asof)-timedelta(days=MAX_DAYS)).isoformat())
-    start=max(start,f'{day(asof).year}-01-01')
+    start=max(start,FIRST_DAY)
     official=sessions(start,asof)
     supported={target:[] for target in official}
     for bundle,proof in verified:

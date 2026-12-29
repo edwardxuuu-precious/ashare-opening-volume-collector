@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 import uuid
 
-from backend.chips.calendar import sessions
+from backend.chips.calendar import LAST_DAY, sessions
 from backend.chips.handoff import local_frames
 from backend.detail_bundles import MAX_BUNDLE_BYTES, MAX_BUNDLE_DECODED, publish_bundles
 from backend.trend_volume.daily import Storage, read_stocks, stock_inputs, latest_completed_session
@@ -35,8 +35,7 @@ def local_day(moment):
 def next_effective_session(as_of, recorded_at):
     recorded_day = local_day(recorded_at)
     after = max(as_of, recorded_day)
-    year_end = f'{after[:4]}-12-31'
-    until = min((datetime.fromisoformat(after) + timedelta(days=35)).date().isoformat(), year_end)
+    until = min((datetime.fromisoformat(after) + timedelta(days=35)).date().isoformat(), LAST_DAY)
     candidates = [day for day in sessions(after, until) if day > after]
     if not candidates:
         raise ValueError('NEXT_OFFICIAL_SESSION_UNKNOWN')

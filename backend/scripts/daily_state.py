@@ -52,6 +52,20 @@ def checked_rows(payload, day):
         yield row
 
 
+def exchange_dates(dates):
+    """Apply the reviewed 2027 year even to a pre-rollover Sina checkpoint."""
+    if not dates:
+        return []
+    # The standalone collector starts with backend/ on sys.path. The probe
+    # imports this module without shipping or using the production calendar.
+    if __package__ == 'scripts':
+        from chips.calendar import sessions
+    else:
+        from ..chips.calendar import sessions
+    other = {day for day in dates if not day.startswith('2027-')}
+    return sorted(other.union(sessions('2027-01-01', '2027-12-31')))
+
+
 def load_calendar(out, now, fetcher):
     """Refresh once per calendar day, keeping the full calendar separate from closed dates."""
     path = Path(out) / 'calendar.json'
@@ -66,9 +80,10 @@ def load_calendar(out, now, fetcher):
         saved = dict(calendarAsOf=today, calendarDates=dates)
     else:
         dates = saved.get('calendarDates', saved.get('tradingDates', []))
+    dates = exchange_dates(dates)
     start = six_month_start(today)
     closed = [d for d in dates if start <= d < today or (d == today and now.strftime('%H:%M') >= '15:00')]
-    result = dict(saved, tradingDates=closed, retentionMonths=6, retentionStart=start)
+    result = dict(saved, calendarDates=dates, tradingDates=closed, retentionMonths=6, retentionStart=start)
     if result != read_json(path):
         write_json(path, result)
     return result

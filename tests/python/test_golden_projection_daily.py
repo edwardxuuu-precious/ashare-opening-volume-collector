@@ -214,8 +214,9 @@ class ProjectionDailyTests(unittest.TestCase):
         self.assertEqual(daily.next_effective_session('2026-10-30', '2026-10-30T10:00:00+00:00'), '2026-11-02')
         self.assertEqual(daily.next_effective_session('2026-11-27', '2026-11-27T10:00:00+00:00'), '2026-11-30')
         self.assertEqual(daily.next_effective_session('2026-12-01', '2026-12-01T10:00:00+00:00'), '2026-12-02')
+        self.assertEqual(daily.next_effective_session('2026-12-31', '2026-12-31T10:00:00+00:00'), '2027-01-04')
         with self.assertRaisesRegex(ValueError, 'NEXT_OFFICIAL_SESSION_UNKNOWN'):
-            daily.next_effective_session('2026-12-31', '2026-12-31T10:00:00+00:00')
+            daily.next_effective_session('2027-12-31', '2027-12-31T10:00:00+00:00')
 
     def test_changed_input_reuses_prior_day_not_same_day_result(self):
         store = FakeStore()

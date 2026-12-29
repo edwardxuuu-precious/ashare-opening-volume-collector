@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import {prepareLocalHistory,replayLocalHistory,sameLocalSnapshot} from '../src/lib/chip-local-history.ts';
 import {parseChipHistory} from '../src/lib/chip-history.ts';
-const out='outputs/chips-local-preview-20261020',cases=JSON.parse(fs.readFileSync(out+'/real-parity-input.json','utf8')),rows=[];
+const out=process.argv[2]??'outputs/chips-local-preview-20261020',cases=JSON.parse(fs.readFileSync(out+'/real-parity-input.json','utf8')),rows=[];
 let days=0,profiles=0;
 for(const {stock,expected} of cases){
  const started=performance.now(),frames=prepareLocalHistory(stock),elapsed=performance.now()-started;

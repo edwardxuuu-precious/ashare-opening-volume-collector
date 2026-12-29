@@ -13,9 +13,9 @@ from backend.chips.model import Bar
 
 CODE='999999';DATASET='0123456789abcdef'
 
-def fixture():
+def fixture(end=date(2025,12,31)):
     d=date(2024,9,20);bars=[]
-    while d<=date(2025,12,31):
+    while d<=end:
         if is_session(d.isoformat()):
             p=Decimal('5')+Decimal(len(bars)%30)/100
             bars.append(Bar(d.isoformat(),p,p+Decimal('.2'),p-Decimal('.2'),p+Decimal('.05'),Decimal(10000),p*10000,Decimal('1.5')))

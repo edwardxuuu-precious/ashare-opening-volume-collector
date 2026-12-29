@@ -159,6 +159,15 @@ def target_date(phase, explicit, calendar, now):
     return selected
 
 
+def in_collection_window(phase, now):
+    """Shanghai worker windows also apply to delayed GitHub schedule events."""
+    clock = now.strftime('%H:%M')
+    if phase == 'opening':
+        return '09:50' <= clock < '15:20'
+    return ('07:00' <= clock < '23:55' and not (phase == 'catchup' and
+            ('09:40' <= clock < '09:50' or '15:20' <= clock < '15:30')))
+
+
 def yield_at(phase, now):
     clock = now.strftime('%H:%M')
     if phase == 'opening':
@@ -172,10 +181,15 @@ def yield_at(phase, now):
 
 def select_target(phase, explicit, calendar, cache, legacy, now):
     selected = target_date(phase, explicit, calendar, now)
-    if explicit or phase != 'catchup' or not selected:
+    if explicit or phase == 'opening' or not selected:
         return selected
     targets = cache.get('targets', {})
     selected_summary = targets.get(selected, {}).get('summary', {})
+    # On a holiday or before the close, the fallback can be a held historical
+    # date. Do not bind the worker to it as if it were an explicit repair.
+    if phase == 'close':
+        return None if all_sources_held(selected_summary) else selected
+
     def incomplete(day):
         summary = targets.get(day, {}).get('summary', {})
         return (summary.get('dataComplete') is not True or

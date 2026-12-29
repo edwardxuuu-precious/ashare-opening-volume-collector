@@ -3,7 +3,6 @@
 Port of Filter's adopted structure_at geometry (design SHA below). No signal,
 volume/chip/price screening, order, policy optimization or historical grant.
 """
-from datetime import date
 from hashlib import sha256
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -72,14 +71,12 @@ def _structure(history, axis, index):
 
 
 def grid_row(frame):
-    """Use the declared 2026 exchange calendar; missing rows stay UNKNOWN."""
+    """Use the published exchange calendar; missing rows stay UNKNOWN."""
     result = {'security_id': frame['security_id'], 'name': frame['name'], 'as_of': frame['as_of'],
               'version': VERSION, 'status': 'UNKNOWN', 'reason': 'HISTORY_UNAVAILABLE',
               'geometry': None, 'known_at': None, 'research_only': True}
     as_of = frame['as_of']
     try:
-        if date.fromisoformat(as_of).year != 2026:
-            raise ValueError('OFFICIAL_CALENDAR_YEAR_UNAVAILABLE')
         axis = sessions('2026-01-01', as_of)
         if not axis or axis[-1] != as_of:
             raise ValueError('AS_OF_NOT_EXCHANGE_SESSION')

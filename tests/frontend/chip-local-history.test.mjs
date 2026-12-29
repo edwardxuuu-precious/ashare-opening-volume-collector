@@ -7,6 +7,14 @@ function fixture(){
  history.push({...history[0],date:'2026-10-16'},{...history[0],date:'2026-10-19',open:'10',high:'10',low:'10',close:'10',amount_cny:'1000'});
  return {security_id:'999999',name:'INVENTED',dataset_id:'0123456789abcdef',as_of:'2026-10-19',history,snapshots:{},execution_identity:{files:{'eastmoney_model.py':'f95add1f60ec5fe4fdd5c9e9d6ffc8844b91283307b9525c61e8ba18a3529896'}},model:{version,historical_turnover_decay_coefficient:'2',history_window_bars:210,price_node_count:150,price_bin_width_cny:null,price_grid_kind:'EASTMONEY_150_DYNAMIC_NODES'},unchanged_threshold:null};
 }
+test('first session after New Year replays the last December candle',()=>{
+ const s=fixture();
+ s.history.at(-2).date='2026-12-31';
+ s.history.at(-1).date=s.as_of='2027-01-04';
+ const replay=replayLocalHistory(s,s.as_of);
+ assert.equal(replay.previous_date,'2026-12-31');
+ assert.deepEqual(Object.keys(replay.snapshots).sort(),['2026-12-31','2027-01-04']);
+});
 test('coefficient two replaces all mass at 50% turnover while the old peak interval becomes empty',()=>{
  const s=fixture(),v=replayLocalHistory(s,s.as_of),before=v.snapshots['2026-10-16'],after=v.snapshots[s.as_of];
  assert.deepEqual(before.peak_prices_cny,['5.00']);assert.deepEqual(after.peak_prices_cny,['10.00']);

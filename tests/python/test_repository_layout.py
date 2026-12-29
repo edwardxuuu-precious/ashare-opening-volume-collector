@@ -30,7 +30,15 @@ class RepositoryLayoutTests(unittest.TestCase):
             extracted = directory / 'runtime'
             with tarfile.open(archive) as bundle:
                 # This archive contains only the explicit local files just written above.
-                bundle.extractall(extracted)
+                bundle.extractall(extracted, filter='data')
+            # The standalone runtime has no backend/ package or project imports.
+            subprocess.run([sys.executable, '-I', '-B', '-c', """
+import sys
+sys.path.insert(0, '.')
+from scripts.daily_state import exchange_dates
+dates = exchange_dates(['2026-12-31'])
+assert dates[:2] == ['2026-12-31', '2027-01-04'] and dates[-1] == '2027-12-31'
+"""], cwd=extracted, check=True, timeout=30)
             for entry in ('server/cloud_worker.py', 'scripts/daily_collector.py'):
                 with self.subTest(entry=entry):
                     result = subprocess.run([sys.executable, str(extracted / entry), '--help'],
