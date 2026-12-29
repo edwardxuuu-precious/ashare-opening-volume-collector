@@ -579,16 +579,14 @@ export default function SectorsPage() {
         </button>
       </SiteHeader>
       <WorkbenchPageBar
-        title="核心板块广度与空间扫描"
+        title="板块总览 · 核心板块广度与空间扫描"
         date={data?.asOf}
         dateLabel="实际行情日"
         modeLabel={`复用每日不复权日线 · ${totalUniqueCount} 只核心标的 · 跨模块联动 · 非实时`}
       >
-        <SiteLink href="/golden/video-space">视频空间观察</SiteLink>
-        <SiteLink href="/golden/daily">每日画线</SiteLink>
+        <SiteLink href="/golden/video-space">空间看图</SiteLink>
         <SiteLink href="/chips">每日筹码</SiteLink>
-        <SiteLink href="/concentration">连续集中度</SiteLink>
-        <SiteLink href="/trend">趋势量价</SiteLink>
+        <SiteLink href="/golden/daily">每日画线</SiteLink>
       </WorkbenchPageBar>
 
       <main className="sec-main">

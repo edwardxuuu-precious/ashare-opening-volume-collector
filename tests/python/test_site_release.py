@@ -92,10 +92,19 @@ class SiteReleaseTests(unittest.TestCase):
         return respond
 
     def test_package_preserves_api_and_contains_every_current_route_and_actual_asset(self):
-        self.assertEqual(len(self.routes), 12)
-        self.assertIn('golden/video-space.html', self.routes)
-        self.assertIn('sectors.html', self.routes)
-        self.assertTrue({'concentration.html', 'triangles.html', 'cycle-bottom.html'} <= set(self.routes))
+        self.assertEqual(len(self.routes), 7)
+        self.assertEqual(
+            set(self.routes),
+            {
+                'index.html',
+                'sectors.html',
+                'golden/video-space.html',
+                'chips.html',
+                'chips/calibration.html',
+                'golden/daily.html',
+                'opening.html',
+            },
+        )
         output = self.root / 'outputs/releases/site.zip'
         value = release_site.package(self.root, output)
         self.assertEqual(set(value), {'artifact', 'sha256', 'bytes', 'files'})
@@ -119,8 +128,8 @@ class SiteReleaseTests(unittest.TestCase):
         self.assertFalse(artifact.with_name('portable-deployment.json').exists())
         self.assert_no_external_calls()
 
-    def test_both_artifact_sources_require_triangles_and_concentration_before_aws(self):
-        for missing in ('triangles.html', 'concentration.html'):
+    def test_both_artifact_sources_require_core_routes_before_aws(self):
+        for missing in ('sectors.html', 'opening.html', 'golden/video-space.html'):
             with self.subTest(missing=missing, source='build'):
                 source = self.client / missing
                 source.unlink()

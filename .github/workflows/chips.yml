@@ -214,12 +214,3 @@ jobs:
           rm -f -- "$draft" "$draft.tmp"
           rm -rf -- "$RUNNER_TEMP/chips-$suffix"
 
-  golden:
-    needs: chips
-    if: >-
-      ${{ !cancelled() && needs.chips.outputs.source_complete == 'true' &&
-      needs.chips.outputs.published == 'true' && vars.DISABLE_GOLDEN_UPDATE != 'true' }}
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/golden.yml

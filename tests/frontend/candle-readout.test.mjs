@@ -28,7 +28,6 @@ function component(path) {
 
 const { ChipTradingChart } = component('components/chip-trading-chart');
 const { GoldenCanvas } = component('components/golden-canvas');
-const { TrendChart } = component('app/trend/trend-chart');
 const { CandleChange } = component('components/candle-change');
 const { ChartPeriodControl } = component('components/chart-period-control');
 const { CandleInspectionControl } = component('components/candle-inspection-control');
@@ -46,15 +45,6 @@ test('chip readout shows the selected day return alongside its close', () => {
 test('golden readout shows the daily return even when the previous close is outside its drawing window', () => {
   const html = renderToStaticMarkup(createElement(GoldenCanvas, { history, displayPeriod: 1 }));
   assert.match(textOf(html, 'gw-readout'), /2026-10-15.*收 4\.78.*涨跌幅 -3\.43%.*量/);
-  assert.equal((html.match(/data-candle-date=/g) ?? []).length, 1);
-});
-
-test('trend readout uses the same return while its displayed window omits the previous candle', () => {
-  const html = renderToStaticMarkup(createElement(TrendChart, {
-    stock: { name: '测试样本', volume_unit: 'shares', history: history.map(row => ({ date: row.date, open: Number(row.open), high: Number(row.high), low: Number(row.low), close: Number(row.close), volume: Number(row.volume_shares) })) },
-    date: '2026-10-15', screen: null, initialPeriod: 1,
-  }));
-  assert.match(textOf(html, 'tv-candle-readout'), /2026-10-15.*收 4\.78.*涨跌幅 -3\.43%.*量/);
   assert.equal((html.match(/data-candle-date=/g) ?? []).length, 1);
 });
 
@@ -78,16 +68,12 @@ test('shared return label gives rises and falls a sign and semantic color while 
   }
 });
 
-test('all three chart readouts show identical base fields and explicit share units', () => {
+test('chart readouts show identical base fields and explicit share units', () => {
   const chip = renderToStaticMarkup(createElement(ChipTradingChart, { history, current: null, previous: null, date: '2026-10-15', compareDate: '2026-10-14', appearance: 'workbench' }));
   const golden = renderToStaticMarkup(createElement(GoldenCanvas, { history }));
-  const trend = renderToStaticMarkup(createElement(TrendChart, {
-    stock: { name: '测试样本', volume_unit: 'shares', history: history.map(row => ({ date: row.date, open: Number(row.open), high: Number(row.high), low: Number(row.low), close: Number(row.close), volume: Number(row.volume_shares) })) }, date: '2026-10-15', screen: null,
-  }));
   const expected = '2026-10-15开 4.78高 4.78低 4.78收 4.78涨跌幅 -3.43%量 1,000股';
   assert.equal(textOf(chip, 'chip-candle-readout'), `${expected}换手 2.00%`);
   assert.equal(textOf(golden, 'gw-readout'), expected);
-  assert.equal(textOf(trend, 'tv-candle-readout'), expected);
 });
 
 test('period control shows the selected bar count and discloses a short real history', () => {
@@ -97,12 +83,6 @@ test('period control shows the selected bar count and discloses a short real his
   assert.match(html, /可用 35 根/);
   const full = renderToStaticMarkup(createElement(ChartPeriodControl, { period: 60, periods: [60, 120], availableCount: 60, onPeriodChange() {} }));
   assert.doesNotMatch(full, /可用/);
-});
-
-test('a controlled trend period remains the caller choice instead of resetting to the default', () => {
-  const html = renderToStaticMarkup(createElement(TrendChart, { stock: { name: '测试样本', volume_unit: 'shares', history: history.map(row => ({ date: row.date, open: Number(row.open), high: Number(row.high), low: Number(row.low), close: Number(row.close), volume: Number(row.volume_shares) })) }, date: '2026-10-15', screen: null, initialPeriod: 1, periodValue: 2, lengths: [1, 2] }));
-  assert.equal((html.match(/data-candle-date=/g) ?? []).length, 2);
-  assert.match(html, /aria-pressed="true">2根/);
 });
 
 test('the shared date inspection is a labeled native range over actual available dates', () => {

@@ -1582,16 +1582,16 @@ export default function VideoSpacePage() {
     !videoExtendedSymbols.some((s) => s.code === code);
   return (
     <div className="chip-site video-space">
-      <SiteHeader active="golden" />
+      <SiteHeader active="video-space" />
       <WorkbenchPageBar
-        title="视频空间观察"
+        title="空间看图 · 视频空间观察"
         date={stock?.asOf}
         dateLabel="实际数据日"
         modeLabel="规则回放 · 指数/ETF/全A股 · 非实时"
       >
-        <SiteLink href="/sectors">板块广度</SiteLink>
+        <SiteLink href="/">板块总览</SiteLink>
+        <SiteLink href="/chips">每日筹码</SiteLink>
         <SiteLink href="/golden/daily">每日画线</SiteLink>
-        <SiteLink href="/golden">人工核对</SiteLink>
       </WorkbenchPageBar>
       <div className="vs-layout">
         <aside className="vs-sidebar">

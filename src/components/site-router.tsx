@@ -15,17 +15,12 @@ import { sitePagePath, type SitePath } from '@/lib/site-routes';
 
 const pages = {
   '/': () => import('../app/page'),
+  '/sectors': () => import('../app/sectors/page'),
+  '/golden/video-space': () => import('../app/golden/video-space/page'),
   '/chips': () => import('../app/chips/page'),
   '/chips/calibration': () => import('../app/chips/calibration/page'),
-  '/concentration': () => import('../app/concentration/page'),
-  '/trend': () => import('../app/trend/page'),
-  '/trend/research': () => import('../app/trend/research/page'),
-  '/golden': () => import('../app/golden/page'),
   '/golden/daily': () => import('../app/golden/daily/page'),
-  '/golden/video-space': () => import('../app/golden/video-space/page'),
-  '/sectors': () => import('../app/sectors/page'),
-  '/triangles': () => import('../app/triangles/page'),
-  '/cycle-bottom': () => import('../app/cycle-bottom/page'),
+  '/opening': () => import('../app/opening/page'),
 } satisfies Record<SitePath, () => Promise<{ default: ComponentType }>>;
 type PagePath = SitePath;
 type Navigation = {

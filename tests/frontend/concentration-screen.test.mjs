@@ -319,19 +319,30 @@ test('missing points need reasons, finite values and an ordered shared session a
   );
 });
 
-test('concentration stays an authenticated site route and preserves existing routes', () => {
-  assert.ok(sitePaths.includes('/concentration'));
-  assert.equal(sitePagePath('/concentration/'), '/concentration');
-  assert.equal(sitePagePath('/concentration/extra'), null);
+test('site routes keep active pages and retire removed routes cleanly', () => {
   for (const route of [
     '/',
+    '/sectors',
+    '/golden/video-space',
     '/chips',
     '/chips/calibration',
+    '/golden/daily',
+    '/opening',
+  ]) {
+    assert.ok(sitePaths.includes(route));
+    assert.equal(sitePagePath(route), route);
+  }
+  for (const retired of [
+    '/concentration',
+    '/concentration/',
     '/trend',
     '/trend/research',
     '/golden',
-  ])
-    assert.equal(sitePagePath(route), route);
+    '/triangles',
+    '/cycle-bottom',
+  ]) {
+    assert.equal(sitePagePath(retired), null);
+  }
 });
 
 

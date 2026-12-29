@@ -1,4 +1,0 @@
-.td-signal{display:inline-block;padding:2px 7px;border-radius:4px;background:var(--ui-sidebar);color:var(--ui-muted);font-size:10px;white-space:nowrap}
-.td-signal-selected{background:var(--ui-selected);color:var(--ui-accent)}
-.td-signal-watching,.td-signal-unknown{background:#faf6ed;color:#946116}
-.td-history-link{display:inline-block;color:var(--ui-accent);font-size:12px;margin-top:12px}
