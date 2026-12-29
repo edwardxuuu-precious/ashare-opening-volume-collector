@@ -9,6 +9,7 @@ import {
   uniquePoolCodes,
 } from '../../src/lib/sector-pools.ts';
 import {
+  SECTOR_FETCH_DEFAULTS,
   analyzeSectorMember,
   classifyBottomHit,
   isNearBottomCandidate,
@@ -71,6 +72,18 @@ test('sitePaths exposes streamlined active routes and excludes retired pages', (
   for (const retired of ['/triangles', '/cycle-bottom', '/golden', '/trend', '/trend/research', '/concentration']) {
     assert.equal(sitePagePath(retired), null);
   }
+});
+
+test('SECTOR_FETCH_DEFAULTS stays strictly below the 20 req/s API Gateway throttle ceiling', () => {
+  assert.ok(SECTOR_FETCH_DEFAULTS.concurrency <= 4);
+  assert.ok(SECTOR_FETCH_DEFAULTS.minRequestIntervalMs >= 200);
+  const maxRequestsPerSecond =
+    (SECTOR_FETCH_DEFAULTS.concurrency * 1000) /
+    SECTOR_FETCH_DEFAULTS.minRequestIntervalMs;
+  assert.ok(
+    maxRequestsPerSecond < 18,
+    `Expected steady rate < 18 req/s, got ${maxRequestsPerSecond.toFixed(2)}`,
+  );
 });
 
 test('default sector pools contain 82 unique verified codes and JSON export/import round-trips', () => {

@@ -1005,18 +1005,38 @@ function readAuthedJson(path: string, signal: AbortSignal): Promise<unknown> {
   });
 }
 
+export const SECTOR_FETCH_DEFAULTS = {
+  concurrency: 4,
+  minRequestIntervalMs: 240,
+} as const;
+
+function waitPacing(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function fetchMemberHistory(
   code: string,
   manifest: MarketManifest,
   signal: AbortSignal,
   forceRefresh: boolean,
-): Promise<readonly VideoBar[]> {
+): Promise<{ history: readonly VideoBar[]; fromCache: boolean }> {
   const cacheKey = isEtfCode(code)
     ? `${ETF_DATASET}:${code}`
     : `${manifest.dataset_id}:${code}`;
   if (!forceRefresh) {
     const cached = historyCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) return { history: cached, fromCache: true };
   }
   if (isEtfCode(code)) {
     const raw = await readAuthedJson(
@@ -1025,7 +1045,7 @@ async function fetchMemberHistory(
     );
     const verified = await verifyEtfStock(code, raw);
     setHistoryCache(cacheKey, verified.history);
-    return verified.history;
+    return { history: verified.history, fromCache: false };
   }
   const raw = await readAuthedJson(
     `/data/chips/daily/${manifest.dataset_id}/${code}.json`,
@@ -1038,7 +1058,7 @@ async function fetchMemberHistory(
   };
   const frame = parseMarketStockFrame(raw, code, videoManifest);
   setHistoryCache(cacheKey, frame.history);
-  return frame.history;
+  return { history: frame.history, fromCache: false };
 }
 
 function summarizeIndexSnapshot(
@@ -1096,13 +1116,15 @@ export async function loadSectorDashboard({
   pools,
   signal,
   onProgress,
-  concurrency = 10,
+  concurrency = SECTOR_FETCH_DEFAULTS.concurrency,
+  minRequestIntervalMs = SECTOR_FETCH_DEFAULTS.minRequestIntervalMs,
   forceRefresh = false,
 }: {
   pools: readonly SectorPool[];
   signal: AbortSignal;
   onProgress?: (progress: { done: number; total: number }) => void;
   concurrency?: number;
+  minRequestIntervalMs?: number;
   forceRefresh?: boolean;
 }): Promise<SectorDashboardData> {
   if (forceRefresh) clearSectorHistoryCache();
@@ -1269,13 +1291,16 @@ export async function loadSectorDashboard({
       while (cursor < requestedCodes.length) {
         if (signal.aborted) return;
         const code = requestedCodes[cursor++];
+        const startedAt = Date.now();
+        let fetchedLive = false;
         try {
-          const history = await fetchMemberHistory(
+          const { history, fromCache } = await fetchMemberHistory(
             code,
             chipsManifest,
             signal,
             forceRefresh,
           );
+          fetchedLive = !fromCache;
           if (signal.aborted) return;
           const chipRow = chipMap.get(code) ?? null;
           const name = chipRow?.name ?? resolveSymbolName(code, catalog);
@@ -1293,12 +1318,17 @@ export async function loadSectorDashboard({
             }),
           );
         } catch {
+          fetchedLive = true;
           if (signal.aborted) return;
           failedCodes.push(code);
         } finally {
           done++;
           if (!signal.aborted)
             onProgress?.({ done, total: requestedCodes.length });
+        }
+        if (fetchedLive && minRequestIntervalMs > 0 && cursor < requestedCodes.length && !signal.aborted) {
+          const remaining = minRequestIntervalMs - (Date.now() - startedAt);
+          if (remaining > 0) await waitPacing(remaining, signal);
         }
       }
     },
