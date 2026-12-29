@@ -9,13 +9,13 @@ import pandas as pd
 try:
     from .sina_unadjusted import minute_unadjusted
     from .universe_cache import load_universe
-    from .retention import six_month_start,validate_dates,retain_six_months
+    from .retention import validate_dates,retain_six_months
     from .reconciliation import VERIFICATION_VERSION,FallbackBudget,eastmoney_pair,reconcile_stock,reconcile_baostock,needs_baostock_checkpoint,sina_observations,QUOTE_FIELDS,QUOTE_METHOD,quote_metrics,window_start,PRICE_FIELDS,PRICE_SCHEMA_VERSION,missing_prices,price_counts,special_status_counts
     from .download_only import POLICY, METHOD as DOWNLOAD_METHOD, evaluate_downloaded
 except ImportError:
     from sina_unadjusted import minute_unadjusted
     from universe_cache import load_universe
-    from retention import six_month_start,validate_dates,retain_six_months
+    from retention import validate_dates,retain_six_months
     from reconciliation import VERIFICATION_VERSION,FallbackBudget,eastmoney_pair,reconcile_stock,reconcile_baostock,needs_baostock_checkpoint,sina_observations,QUOTE_FIELDS,QUOTE_METHOD,quote_metrics,window_start,PRICE_FIELDS,PRICE_SCHEMA_VERSION,missing_prices,price_counts,special_status_counts
     from download_only import POLICY, METHOD as DOWNLOAD_METHOD, evaluate_downloaded
 
@@ -163,7 +163,9 @@ def publish(results,dates,out,scope,universe_total,attempted_count=None,reconcil
         manifest['dates'].extend(d for d in json.loads(previous_manifest.read_text()).get('dates',[]) if d['date'] not in requested and (out/d['file']).exists())
         manifest['dates'].sort(key=lambda d:d['date'],reverse=True)
     calendar_file=out/'calendar.json'
-    if calendar_file.exists():manifest.update(json.loads(calendar_file.read_text()))
+    if calendar_file.exists():
+        # Future sessions belong to the private calendar, not the published axis.
+        manifest.update({k:v for k,v in json.loads(calendar_file.read_text()).items() if k!='calendarDates'})
     if single_source:
         manifest['collectionSourcePolicy']=['sina']
         manifest['calculationPolicy']=POLICY
@@ -241,20 +243,19 @@ def load_checkpoint(path):
 
 def run_collection(args):
     import akshare as ak
+    if __package__:
+        from .daily_state import load_calendar
+    else:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from scripts.daily_state import load_calendar
     single_source=getattr(args,'source_policy','sina')=='sina'
     started=time.monotonic();budget=RequestBudget(args.interval);budget.install()
     out=Path(args.out);cache=out/'checkpoint';cache.mkdir(parents=True,exist_ok=True)
     now=datetime.now(ZoneInfo('Asia/Shanghai'));today=now.date().isoformat()
     universe_payload=load_universe(out/'universe.json',today,ak.stock_info_a_code_name)
     universe_items=universe_payload['rows'];universe=universe_items
-    calendar_file=out/'calendar.json'
-    saved_calendar=json.loads(calendar_file.read_text()) if calendar_file.exists() else {}
-    if saved_calendar.get('calendarAsOf')==today:
-        trading=saved_calendar['tradingDates']
-    else:
-        calendar=ak.tool_trade_date_hist_sina()
-        trading=[str(d) for d in calendar.trade_date if six_month_start(today)<=str(d)<today or (str(d)==today and now.strftime('%H:%M')>='15:00')]
-        write_json(calendar_file,{'calendarAsOf':today,'tradingDates':trading,'retentionMonths':6,'retentionStart':six_month_start(today)})
+    trading=load_calendar(out, now, lambda: ak.tool_trade_date_hist_sina())['tradingDates']
     explicit=getattr(args,'dates',None)
     dates=validate_dates(explicit.split(','),today,trading) if explicit else sorted(trading)[-(186 if getattr(args,'months',None)==6 else args.days):]
     if not dates:raise RuntimeError('No completed trading dates available')

@@ -278,18 +278,17 @@ def run(args, publisher):
     previous = read_json(root/'worker-state.json')
     cache = validate_cache(read_json(out/'refresh-state.json', dict(version=1, targets={})))
     def no_work(reason):
-        value = dict(previous, status='completed', state='completed', outcome='no_work', phase=phase, noOp=True,
+        # Private invocation result only. The previous target and its unresolved
+        # gaps remain visible in the published status, independent of this skip.
+        value = dict(status='no_work', outcome='no_work', phase=phase, noOp=True,
+                     workStarted=False, targetDate=None, dates=[],
                      exitCode=0, exitReason='no_work', updatedAt=began.isoformat(),
                      message=reason)
         collect.write_json(root/'worker-state.json', value)
-        publisher.publish_status(value)
         return 0
     clock = began.strftime('%H:%M')
-    if clock < '07:00' or clock >= '23:55' or (phase == 'catchup' and
-            ('09:40' <= clock < '09:50' or '15:20' <= clock < '15:30')):
+    if not refresh.in_collection_window(phase, began):
         return no_work('当前处于暂停或让位窗口；断点保留')
-    if phase == 'opening' and not '09:50' <= clock < '15:20':
-        return no_work('当前不在上午预采窗口；未发布未收盘指标')
     ctx = mp.get_context('spawn')
     cutoff = refresh.yield_at(phase, began)
     deadline = min(deadline_for(began, cutoff), started+max(.1, args.max_minutes-10)*60)

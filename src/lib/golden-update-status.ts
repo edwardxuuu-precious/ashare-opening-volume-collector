@@ -1,9 +1,20 @@
+import calendars from './chip-history-calendar.json' with {type:'json'};
+
 export type GoldenUpdateStatus={schema:'stock.golden.update.v1';state:'RUNNING'|'COMPLETE'|'PARTIAL'|'FAILED';target_date:string;data_as_of:string|null;data_generated_at:string|null;dataset_id:string|null;total:20;processed:number;ready:number;started_at:string;updated_at:string;finished_at:string|null;lease_expires_at:string;error:string|null;missing:{symbol:string;name:string;reason:string}[];schedule:{timezone:string;first:string;retries:string[];next_run_at:string|null};run_url:string|null};
-const closed=[['01-01','01-03'],['02-15','02-23'],['04-04','04-06'],['05-01','05-05'],['06-19','06-21'],['09-25','09-27'],['10-01','10-07']];
+
 export function expectedGoldenDay(now=new Date()):string|null{
- const local=new Date(now.getTime()+8*3600000);if(local.getUTCFullYear()!==2026)return null;
- if(local.getUTCHours()*60+local.getUTCMinutes()<15*60+45)local.setUTCDate(local.getUTCDate()-1);
- for(let i=0;i<20;i++){const day=local.toISOString().slice(0,10),md=day.slice(5),week=local.getUTCDay();if(week!==0&&week!==6&&!closed.some(([a,b])=>a<=md&&md<=b))return day;local.setUTCDate(local.getUTCDate()-1);}return null;
+  const local=new Date(now.getTime()+8*3600000);
+  const years:Record<string,string[][]>=calendars;
+  if(!years[local.getUTCFullYear()])return null;
+  if(local.getUTCHours()*60+local.getUTCMinutes()<15*60+45)local.setUTCDate(local.getUTCDate()-1);
+  for(let i=0;i<20;i++){
+    const closed=years[local.getUTCFullYear()];
+    if(!closed || local.getUTCFullYear()<2026)return null;
+    const day=local.toISOString().slice(0,10),md=day.slice(5),week=local.getUTCDay();
+    if(week!==0 && week!==6 && !closed.some(([a,b])=>a<=md && md<=b))return day;
+    local.setUTCDate(local.getUTCDate()-1);
+  }
+  return null;
 }
 export function parseGoldenStatus(input:unknown):GoldenUpdateStatus{
  const x=input as GoldenUpdateStatus;

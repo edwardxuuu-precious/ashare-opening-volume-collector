@@ -54,7 +54,7 @@ class TargetDay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'TEN_COMPLETED_SESSIONS_REQUIRED'):
             self.choose('2026-10-26T15:40:00+08:00','2026-10-25')
         with self.assertRaisesRegex(ValueError,'OFFICIAL_CALENDAR_YEAR_UNAVAILABLE'):
-            self.choose('2027-01-04T15:40:00+08:00')
+            self.choose('2028-01-04T15:40:00+08:00')
 
     def test_workflow_primary_and_original_catchup_times(self):
         workflow=(Path(__file__).resolve().parents[2]/'.github/workflows/chips.yml').read_text(encoding='utf-8')

@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener, ProxyHandler
 
-from backend.chips.calendar import sessions as official_sessions
+from backend.chips.calendar import FIRST_DAY, LAST_DAY, sessions as official_sessions
 
 MAX_RESPONSE = 8 * 1024 * 1024
 CSI = 'https://www.csindex.com.cn/csindex-home/perf/index-perf'
@@ -89,7 +89,7 @@ def parse_shanghai(raw, *, end):
     if not isinstance(rows, list) or len(rows) > 15000:
         raise ValueError('SHANGHAI_RESPONSE_FORMAT')
     result, seen = [], set()
-    current_calendar = set(official_sessions('2026-01-01', '2026-12-31'))
+    current_calendar = set(official_sessions(FIRST_DAY, LAST_DAY))
     for row in rows:
         day = valid_day(str(row['date']).split('T')[0])
         if day in seen:
@@ -98,7 +98,7 @@ def parse_shanghai(raw, *, end):
         frame = {key: positive(row.get(key)) for key in ('open', 'high', 'low', 'close')}
         if frame['low'] > min(frame['open'], frame['close']) or frame['high'] < max(frame['open'], frame['close']):
             raise ValueError('SHANGHAI_INVALID_OHLC')
-        if day > end or (day.startswith('2026-') and day not in current_calendar):
+        if day > end or (FIRST_DAY <= day <= LAST_DAY and day not in current_calendar):
             continue
         result.append({'date': day, **frame})
     result.sort(key=lambda row: row['date'])
@@ -113,8 +113,9 @@ def fetch_sources(*, include_nonpure=False, moment=None, fetcher=get):
     shanghai = parse_shanghai(raw_shanghai, end=end)
     calendar = {row['date'] for row in shanghai}
     latest = shanghai[-1]['date']
-    if end.startswith('2026-'):
-        current = official_sessions('2026-01-01', end)
+    verified = FIRST_DAY <= end <= LAST_DAY
+    if verified:
+        current = official_sessions(FIRST_DAY, end)
         calendar.update(current)
         if current:
             latest = current[-1]
@@ -124,11 +125,11 @@ def fetch_sources(*, include_nonpure=False, moment=None, fetcher=get):
         'id': 'shanghai', 'code': '000001', 'name': '上证综合指数', 'provider': '新浪财经',
         'firstDate': shanghai[0]['date'], 'lastDate': shanghai[-1]['date'], 'rows': len(shanghai),
         'excludedRows': 0, 'missingSessions': 0, 'url': SHANGHAI,
-        'note': '不复权日线合成真实月K；2026交易日按交易所日历核对，早年按来源实有交易日。',
-        'calendarVerified': end.startswith('2026-'),
+        'note': '不复权日线合成真实月K；2026年起交易日按交易所日历核对，早年按来源实有交易日。',
+        'calendarVerified': verified,
         'sha256': hashlib.sha256(raw_shanghai).hexdigest(),
     }]
-    if not end.startswith('2026-'):
+    if not verified:
         metadata[0]['note'] = '当前年度交易日历尚未核对，仅按来源实有日期更新；不据此声明最新交易日数据完整。'
     specs = [('equity', 'H00300', '沪深300全收益指数', '2004-12-31'),
              ('government', '000012', '上证国债指数', '2003-01-02')]

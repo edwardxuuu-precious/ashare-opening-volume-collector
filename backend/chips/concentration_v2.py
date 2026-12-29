@@ -6,7 +6,7 @@ import json
 import math
 import re
 
-from .calendar import SOURCES, sessions as calendar_sessions
+from .calendar import FIRST_DAY, SOURCES, sessions as calendar_sessions
 from .concentration import WINDOW_POLICY, concentration_value, encoded, trailing_sessions
 from .eastmoney_model import VERSION, WINDOW, calculate
 from .listing import trusted_listing
@@ -21,7 +21,7 @@ SEGMENT_SIZE = 32
 
 def supported_sessions(as_of):
     trailing_sessions(as_of)
-    return calendar_sessions(as_of[:4] + '-01-01', as_of)
+    return calendar_sessions(FIRST_DAY, as_of)
 
 
 def validate_values(values):

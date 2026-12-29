@@ -11,7 +11,6 @@ WORKFLOWS = {
     'chips.yml': 'DISABLE_CHIPS_UPDATE',
     'trend-volume.yml': 'DISABLE_TREND_VOLUME_UPDATE',
     'golden-projection.yml': 'DISABLE_GOLDEN_PROJECTION_UPDATE',
-    'golden.yml': 'DISABLE_GOLDEN_UPDATE',
 }
 
 
@@ -74,11 +73,8 @@ class DailyWorkflowTriggers(unittest.TestCase):
         tail = ' '.join(steps['concentration']['if'].split())
         self.assertIn("(inputs.mode == 'derive' || (github.event_name == 'workflow_dispatch' && "
                       "inputs.automatic_origin == '') || steps.followup.outputs.concentration_due == 'true')", tail)
-        self.assertEqual(set(jobs), {'chips', 'golden'})
-        golden = jobs['golden']
-        self.assertEqual(golden['needs'], 'chips')
-        self.assertEqual(golden['uses'], './.github/workflows/golden.yml')
-        self.assertEqual(golden['permissions'], {'contents': 'read', 'id-token': 'write'})
+        self.assertEqual(set(jobs), {'chips'})
+        self.assertNotIn('golden.yml', text)
         for source, concentration, publication, cancelled, eligible in (
             ('success', 'success', 'true', False, True),
             ('success', 'success', '', False, False),
@@ -90,10 +86,9 @@ class DailyWorkflowTriggers(unittest.TestCase):
             values = {'steps.source.outcome': source, 'steps.concentration.outcome': concentration,
                       'steps.source.outputs.published': publication}
             ready = evaluate_condition(chips['outputs']['source_complete'], values)
-            values.update({'needs.chips.outputs.source_complete': str(ready).lower(),
-                           'needs.chips.outputs.published': publication})
-            for filename in ('golden-projection.yml', 'trend-volume.yml', 'golden.yml'):
-                step = golden if filename == 'golden.yml' else steps[Path(filename).stem.replace('-', '_')]
+            self.assertEqual(ready, source == concentration == 'success')
+            for filename in ('golden-projection.yml', 'trend-volume.yml'):
+                step = steps[Path(filename).stem.replace('-', '_')]
                 # Explicit status check prevents GitHub's implicit success()
                 # from suppressing siblings after a downstream reader failure.
                 self.assertIn('!cancelled()', step['if'])
@@ -127,9 +122,6 @@ class DailyWorkflowTriggers(unittest.TestCase):
                 self.assertIn('  schedule:', text)
                 if filename == 'chips.yml':
                     for cron in ('40 7 * * *', '20 13 * * *', '20 18 * * *'):
-                        self.assertIn(f"cron: '{cron}'", text)
-                elif filename == 'golden.yml':
-                    for cron in ('45 7 * * 1-5', '15 8,9,12 * * 1-5'):
                         self.assertIn(f"cron: '{cron}'", text)
                 else:
                     self.assertIn("cron: '40 13,18 * * 1-5'", text)

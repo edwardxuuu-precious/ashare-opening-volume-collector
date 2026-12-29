@@ -32,7 +32,7 @@ class ClockRules(unittest.TestCase):
         for day in ('2026-10-25','2026-10-05'):
             self.assertEqual(g.time_gate(at(day+'T18:00:00'))['reason'],'NON_TRADING_DAY')
     def test_unknown_year_and_naive_clock_fail_closed(self):
-        for value in (datetime(2026,10,26,18),at('2027-01-04T18:00:00')):
+        for value in (datetime(2026,10,26,18),at('2028-01-04T18:00:00')):
             with self.assertRaises(ValueError):g.time_gate(value)
 
 class Decisions(unittest.TestCase):

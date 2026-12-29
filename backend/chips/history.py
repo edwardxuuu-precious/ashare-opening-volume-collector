@@ -16,7 +16,7 @@ import json
 import re
 from collections import OrderedDict
 from threading import Lock
-from .calendar import CLOSED as CLOSED_2026
+from .calendar import CLOSURES, YEAR_SOURCES
 from .eastmoney_model import MODEL, VERSION, calculate, compare_snapshots
 from .model import Bar, iso_day, number
 from .ohlc4_input import prepare_eastmoney, validate_bar
@@ -25,13 +25,13 @@ CALENDARS = {
     2023: [('01-01','01-02'),('01-21','01-27'),('04-05','04-05'),('04-29','05-03'),('06-22','06-24'),('09-29','10-06')],
     2024: [('01-01','01-01'),('02-09','02-17'),('04-04','04-06'),('05-01','05-05'),('06-10','06-10'),('09-15','09-17'),('10-01','10-07')],
     2025: [('01-01','01-01'),('01-28','02-04'),('04-04','04-06'),('05-01','05-05'),('05-31','06-02'),('10-01','10-08')],
-    2026: CLOSED_2026,
+    **CLOSURES,
 }
 CALENDAR_SOURCES = {
     2023: 'https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20221227_5714459.shtml',
     2024: 'https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20231226_5733941.shtml',
     2025: 'https://www.sse.com.cn/disclosure/announcement/general/c/c_20241223_10767108.shtml',
-    2026: 'https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml',
+    **{year: urls[0] for year, urls in YEAR_SOURCES.items()},
 }
 
 

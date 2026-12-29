@@ -12,7 +12,8 @@ from test_baostock_reconciliation import pair,DAY,OLD,initial
 class BaoCollectionTests(unittest.TestCase):
     def run_case(self,fail_publish=False):
         folder=tempfile.TemporaryDirectory();self.addCleanup(folder.cleanup);out=Path(folder.name)
-        today=datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+        moment=datetime(2026,9,4,17,tzinfo=ZoneInfo('Asia/Shanghai'))
+        today=moment.date().isoformat()
         (out/'calendar.json').write_text(json.dumps(dict(calendarAsOf=today,tradingDates=[OLD,DAY])))
         (out/'checkpoint').mkdir();rows=initial()
         rows[OLD]=dict(collect.evaluate('600519','test',OLD,*pair()),verifiedAt='prior-proof')
@@ -33,6 +34,7 @@ class BaoCollectionTests(unittest.TestCase):
         from contextlib import ExitStack
         with ExitStack() as stack:
             from contextlib import redirect_stdout
+            stack.enter_context(patch.object(collect,'datetime',wraps=datetime)).now.return_value=moment
             output=stack.enter_context(redirect_stdout(io.StringIO()))
             for p in patches:stack.enter_context(p)
             if fail_publish:stack.enter_context(patch.object(collect,'publish',side_effect=RuntimeError('publish failed')))

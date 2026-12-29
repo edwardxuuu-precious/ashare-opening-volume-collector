@@ -18,6 +18,14 @@ def _special(status_type, label, description, started_at, source,
 
 
 NOTICES = {
+    ('920023', '2026-12-07'): dict(
+        noticeId='2026-065', disclosedAt='2026-12-04', reviewedAt='2026-12-29',
+        url='https://static.cninfo.com.cn/finalpage/2026-12-04/1225710245.PDF',
+        specialStatus=_special(
+            'major_illegal', '叠加退市风险警示停牌',
+            '田野创新股份有限公司收到行政处罚事先告知书，股票于2026-12-07停牌一个交易日，2026-12-08复牌。',
+            '2026-12-07', '巨潮资讯公司公告', '股票停牌一个交易日公告',
+            'https://static.cninfo.com.cn/finalpage/2026-12-04/1225710245.PDF')),
     **{('000016', day): dict(
         noticeId='2026-55', disclosedAt='2026-08-22',
         url='https://static.cninfo.com.cn/finalpage/2026-08-22/1225490821.PDF')
@@ -149,7 +157,7 @@ def evidence(code, day):
                 evidenceTiming=('retrospective_confirmation' if disclosed > day else
                                 'ongoing_suspension_notice' if code == '600929' else 'contemporaneous'))
     if special_status:
-        result['reviewedAt'] = '2026-09-20'
+        result['reviewedAt'] = notice.get('reviewedAt', '2026-09-20')
         result['specialStatus'] = special_status
     return result
 
