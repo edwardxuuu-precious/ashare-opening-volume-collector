@@ -377,6 +377,121 @@ class DispatcherExecutionTests(unittest.TestCase):
         trim_ledger(ledger, at())
         self.assertEqual(list(ledger["attempts"]), ["catchup:2026-03-09"])
 
+    def test_same_day_catchup_and_opening_expire_from_ledger_after_14_days(self):
+        ledger = {"attempts": {
+            key: {"failures": CATCHUP_FAILURE_LIMIT, "lastDispatchAt": "2026-03-09T00:00:00Z"}
+            for key in ("catchup:2026-03-09", "catchup:2026-03-09:same-day", "opening:2026-03-09")
+        }}
+        trim_ledger(ledger, at())
+        self.assertEqual(list(ledger["attempts"]), ["catchup:2026-03-09"])
+
+    def test_same_day_catchup_breaker_isolated_from_t_plus_1_until_post_day_limit(self):
+        day, next_day = "2026-09-08", "2026-09-09"
+        s3 = MemoryS3(status(targets={
+            day: {"dataComplete": False, "firstPassComplete": True,
+                  "unprocessedCount": 0, "pendingCount": 1, "priceMissing": 0},
+            next_day: {"openingComplete": True, "dataComplete": True, "priceDataComplete": True},
+        }))
+        github = FakeGitHub()
+        t = at("16:00", day)
+        for index in range(CATCHUP_FAILURE_LIMIT):
+            res = dispatch_once({}, s3, "bucket", lambda: github, t)
+            self.assertTrue(res["dispatched"], index)
+            self.assertEqual((res["phase"], res["targetDate"]), ("catchup", day))
+            github.runs[res["runId"]] = {"status": "completed", "conclusion": "failure",
+                                         "updated_at": (t + timedelta(minutes=2)).isoformat()}
+            t += timedelta(minutes=40)
+        stopped = dispatch_once({}, s3, "bucket", lambda: github, t)
+        self.assertEqual(stopped, {"dispatched": False, "reason": "catchup_failure_limit"})
+        writes_before = len(s3.writes)
+        self.assertEqual(dispatch_once({}, s3, "bucket", self.fail, t + timedelta(minutes=40)),
+                         {"dispatched": False, "reason": "catchup_failure_limit"})
+        self.assertEqual(len(s3.writes), writes_before)
+
+        # T+1 must dispatch under catchup:<day> so refresh.py can accrue sourceObservation.
+        t1_times = [at(clock, next_day) for clock in ("07:00", "07:40", "08:20", "09:00", "10:00", "10:40")]
+        for index, stamp in enumerate(t1_times[:-1]):
+            res = dispatch_once({}, s3, "bucket", lambda: github, stamp)
+            self.assertTrue(res["dispatched"], (index, res))
+            self.assertEqual((res["phase"], res["targetDate"]), ("catchup", day))
+            github.runs[res["runId"]] = {"status": "completed", "conclusion": "failure",
+                                         "updated_at": (stamp + timedelta(minutes=2)).isoformat()}
+        self.assertEqual(dispatch_once({}, s3, "bucket", lambda: github, t1_times[-1]),
+                         {"dispatched": False, "reason": "catchup_failure_limit"})
+        writes_before = len(s3.writes)
+        self.assertEqual(dispatch_once({}, s3, "bucket", self.fail, at("11:20", next_day)),
+                         {"dispatched": False, "reason": "catchup_failure_limit"})
+        self.assertEqual(len(s3.writes), writes_before)
+        attempts = s3.data[STATE_KEY]["attempts"]
+        self.assertEqual(attempts["catchup:" + day + ":same-day"]["failures"], CATCHUP_FAILURE_LIMIT)
+        self.assertEqual(attempts["catchup:" + day]["failures"], CATCHUP_FAILURE_LIMIT)
+        trim_ledger(s3.data[STATE_KEY], at("07:00", "2026-10-01"))
+        self.assertIn("catchup:" + day, s3.data[STATE_KEY]["attempts"])
+        self.assertNotIn("catchup:" + day + ":same-day", s3.data[STATE_KEY]["attempts"])
+
+    def test_stalled_opening_stops_without_token_or_write_until_durable_progress(self):
+        day = "2026-09-08"
+        s3 = MemoryS3(status(targets={
+            day: {"openingComplete": False, "openingUnprocessedCount": 0, "openingMissingCount": 2},
+        }))
+        github = FakeGitHub()
+        stamps = [at(clock, day) for clock in ("10:00", "10:40", "11:20", "12:00")]
+        for index, stamp in enumerate(stamps[:-1]):
+            res = dispatch_once({}, s3, "bucket", lambda: github, stamp)
+            self.assertTrue(res["dispatched"], index)
+            self.assertEqual((res["phase"], res["targetDate"]), ("opening", day))
+            github.runs[res["runId"]] = {"status": "completed", "conclusion": "failure",
+                                         "updated_at": (stamp + timedelta(minutes=2)).isoformat()}
+        stopped = dispatch_once({}, s3, "bucket", lambda: github, stamps[-1])
+        self.assertEqual(stopped, {"dispatched": False, "reason": "opening_failure_limit"})
+        self.assertEqual(len(github.dispatched), 3)
+        writes_before = len(s3.writes)
+        for phase in ("opening", "watchdog"):
+            self.assertEqual(dispatch_once({"phase": phase}, s3, "bucket", self.fail, at("12:40", day)),
+                             {"dispatched": False, "reason": "opening_failure_limit"})
+        self.assertEqual(len(s3.writes), writes_before)
+        s3.data["collector/refresh-status.json"]["targets"][day]["openingMissingCount"] = 1
+        reopened = dispatch_once({"phase": "watchdog"}, s3, "bucket", lambda: github, at("12:40", day))
+        self.assertTrue(reopened["dispatched"])
+        self.assertEqual((reopened["phase"], reopened["targetDate"]), ("opening", day))
+        record = s3.data[STATE_KEY]["attempts"]["opening:" + day]
+        self.assertEqual(record["failures"], 0)
+        self.assertEqual(record["backlog"], {"openingUnprocessedCount": 0, "openingMissingCount": 1})
+
+    def test_tripped_opening_lets_watchdog_fall_through_to_due_catchup(self):
+        day, prev = "2026-09-08", "2026-09-07"
+        opening_target = {"openingComplete": False, "openingUnprocessedCount": 2, "openingMissingCount": 2}
+        saved = status(targets={
+            day: opening_target,
+            prev: {"dataComplete": False, "pendingCount": 2},
+        })
+        attempts = {"opening:" + day: {"failures": 3, "backlog": {"openingUnprocessedCount": 2, "openingMissingCount": 2}}}
+        self.assertEqual(choose_work(saved, "opening", at("10:00", day), attempts),
+                         (None, "opening_failure_limit"))
+        work, reason = choose_work(saved, "watchdog", at("10:00", day), attempts)
+        self.assertEqual(reason, "due")
+        self.assertEqual((work["phase"], work["target_date"]), ("catchup", prev))
+
+        s3, github = MemoryS3(saved), FakeGitHub()
+        s3.data[STATE_KEY] = {"attempts": dict(attempts)}
+        self.assertEqual(dispatch_once({"phase": "opening"}, s3, "bucket", self.fail, at("10:00", day)),
+                         {"dispatched": False, "reason": "opening_failure_limit"})
+        self.assertFalse(s3.writes)
+        dispatched = dispatch_once({"phase": "watchdog"}, s3, "bucket", lambda: github, at("10:00", day))
+        self.assertTrue(dispatched["dispatched"])
+        self.assertEqual((dispatched["phase"], dispatched["targetDate"]), ("catchup", prev))
+
+        # Source-held history must not mask opening_failure_limit on watchdog.
+        saved["targets"][prev] = {"dataComplete": False, "pendingCount": 1, "sourceBlockedCount": 1,
+                                  "unprocessedCount": 0, "retryableCount": 0, "automaticActionableCount": 0}
+        self.assertEqual(choose_work(saved, "watchdog", at("10:00", day), attempts),
+                         (None, "opening_failure_limit"))
+        # Durable openingUnprocessedCount progress reopens opening priority.
+        opening_target["openingUnprocessedCount"] = 1
+        work, reason = choose_work(saved, "watchdog", at("10:00", day), attempts)
+        self.assertEqual(reason, "due")
+        self.assertEqual((work["phase"], work["target_date"]), ("opening", day))
+
     def test_expired_backlog_does_not_mint_token_write_ledger_or_dispatch(self):
         s3 = MemoryS3(status(calendarDates=["2026-03-06", "2026-09-24", "2026-09-28"],
                              calendarValidThrough="2026-09-28", targets={

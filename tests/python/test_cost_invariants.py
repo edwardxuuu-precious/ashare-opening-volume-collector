@@ -151,6 +151,43 @@ class RetryCosts(unittest.TestCase):
         target.update(priceMissing=1)
         self.assertEqual(choose()[0]['target_date'], DAY)
 
+    def test_stalled_opening_stops_but_durable_progress_reopens(self):
+        today = '2026-12-29'
+        limit = getattr(dispatcher, 'OPENING_FAILURE_LIMIT', 3)
+        target = dict(openingComplete=False, openingUnprocessedCount=1, openingMissingCount=2)
+        status = dict(calendarDates=[DAY, today], calendarValidThrough='2026-12-31', targets={today: target})
+        attempt = dict(failures=limit-1, backlog=dict(openingUnprocessedCount=1, openingMissingCount=2))
+        def choose(phase='opening'):
+            return dispatcher.choose_work(status, phase, at(today+'T10:05'), {'opening:'+today: attempt})
+        self.assertEqual(choose()[0]['phase'], 'opening')
+        attempt['failures'] += 1
+        target.update(lastAttemptedAt=today+'T10:00:00+08:00', openingRetryableCount=1)
+        self.assertEqual(choose('opening'), (None, 'opening_failure_limit'))
+        self.assertEqual(choose('watchdog'), (None, 'opening_failure_limit'))
+        target.update(openingUnprocessedCount=0, openingMissingCount=3)
+        self.assertEqual(choose('opening'), (None, 'opening_failure_limit'))
+        target.update(openingUnprocessedCount=0, openingMissingCount=2)
+        self.assertEqual(choose('opening')[0]['phase'], 'opening')
+        target.update(openingUnprocessedCount=1, openingMissingCount=1)
+        self.assertEqual(choose('opening')[0]['phase'], 'opening')
+        self.assertIs(type(getattr(dispatcher, 'OPENING_FAILURE_LIMIT', None)), int)
+        self.assertTrue(0 < dispatcher.OPENING_FAILURE_LIMIT <= 3)
+
+    def test_same_day_catchup_does_not_block_t_plus_1_observation_window(self):
+        today, tomorrow = '2026-12-29', '2026-12-30'
+        target = dict(dataComplete=False, firstPassComplete=True, unprocessedCount=0, pendingCount=1, priceMissing=0)
+        status = dict(calendarDates=[today, tomorrow], calendarValidThrough='2026-12-31', targets={today: target})
+        attempts = {'catchup:'+today+':same-day': dict(failures=dispatcher.CATCHUP_FAILURE_LIMIT,
+                                                       backlog=dispatcher.backlog(target))}
+        self.assertEqual(dispatcher.choose_work(status, 'watchdog', at(today+'T16:05'), attempts),
+                         (None, 'catchup_failure_limit'))
+        self.assertEqual(dispatcher.choose_work(status, 'watchdog', at(tomorrow+'T07:05'), attempts)[0]['target_date'],
+                         today)
+        attempts['catchup:'+today] = dict(failures=dispatcher.CATCHUP_FAILURE_LIMIT,
+                                          backlog=dispatcher.backlog(target))
+        self.assertEqual(dispatcher.choose_work(status, 'watchdog', at(tomorrow+'T07:05'), attempts),
+                         (None, 'catchup_failure_limit'))
+
     def test_evening_and_overnight_cannot_repeat_daily_repair(self):
         day = '2026-12-31'
         published = dict(manifest(day), execution_identity=runner.implementation_identity(),
