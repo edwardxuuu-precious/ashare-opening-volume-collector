@@ -175,7 +175,9 @@ class RetryCosts(unittest.TestCase):
 
     def test_stalled_close_stops_but_durable_progress_reopens(self):
         today = '2026-12-29'
-        limit = getattr(dispatcher, 'CLOSE_FAILURE_LIMIT', 5)
+        limit = dispatcher.CLOSE_FAILURE_LIMIT
+        self.assertIs(type(limit), int)
+        self.assertTrue(0 < limit <= 5)
         target = dict(dataComplete=False, firstPassComplete=False, unprocessedCount=1, pendingCount=2, priceMissing=1)
         status = dict(calendarDates=[DAY, today], calendarValidThrough='2026-12-31', targets={today: target})
         attempt = dict(failures=limit-1, backlog=dict(unprocessedCount=1, pendingCount=2, priceMissing=1))
@@ -190,8 +192,6 @@ class RetryCosts(unittest.TestCase):
         self.assertEqual(choose('close'), (None, 'close_failure_limit'))
         target.update(unprocessedCount=1, pendingCount=1, priceMissing=1)
         self.assertEqual(choose('close')[0]['phase'], 'close')
-        self.assertIs(type(getattr(dispatcher, 'CLOSE_FAILURE_LIMIT', None)), int)
-        self.assertTrue(0 < dispatcher.CLOSE_FAILURE_LIMIT <= 5)
 
     def test_successful_exit_rejects_failed_or_timed_out_completed_runs(self):
         for outcome in ('completed', 'no_work', 'validated'):

@@ -22,10 +22,16 @@ STATE_KEY = "collector/dispatcher-state.json"
 BACKOFF_MINUTES = (5, 15, 30)
 CATCHUP_FAILURE_LIMIT = 5
 OPENING_FAILURE_LIMIT = 3
-PHASE_FAILURE_LIMITS = {"catchup": CATCHUP_FAILURE_LIMIT, "opening": OPENING_FAILURE_LIMIT}
+CLOSE_FAILURE_LIMIT = 5
+PHASE_FAILURE_LIMITS = {
+    "catchup": CATCHUP_FAILURE_LIMIT,
+    "opening": OPENING_FAILURE_LIMIT,
+    "close": CLOSE_FAILURE_LIMIT,
+}
 PHASE_BACKLOG_KEYS = {
     "catchup": ("unprocessedCount", "pendingCount", "priceMissing"),
     "opening": ("openingUnprocessedCount", "openingMissingCount"),
+    "close": ("unprocessedCount", "pendingCount", "priceMissing"),
 }
 ACTIVE_STATUSES = ("in_progress", "queued", "waiting", "pending", "requested")
 # This Lambda ships without the collector package. Keep the rollout boundary
@@ -154,6 +160,7 @@ def choose_work(status, phase, now, attempts=None):
 
     # Today's prefetch has priority, but it never publishes an unclosed daily ratio.
     opening_tripped = False
+    close_tripped = False
     if is_trading and "09:50" <= clock < "15:20" and phase in ("opening", "watchdog"):
         target = targets.get(today, {})
         if target.get("openingComplete") is not True:
@@ -171,7 +178,13 @@ def choose_work(status, phase, now, attempts=None):
     elif is_trading and clock >= "15:30" and phase in ("close", "watchdog"):
         target = targets.get(today, {})
         if not target_complete(target, today) and not (phase == "watchdog" and first_pass_complete(target)):
-            selected = ("close", today, target, "23:55")
+            if attempts and phase_blocked("close", attempts.get(attempt_key("close", today, today), {}), target):
+                if phase == "close":
+                    return None, "close_failure_limit"
+                close_tripped = True
+                selected = None
+            else:
+                selected = ("close", today, target, "23:55")
         elif phase == "close":
             return None, "data_complete"
         else:
@@ -197,19 +210,21 @@ def choose_work(status, phase, now, attempts=None):
         # candidate here, including bootstrap, before it can use that exception.
         start = six_month_start(today)
         closed = sorted((day for day in dates if day >= start and
-                         (day < today or (day == today and clock >= "15:30"))),
+                         (day < today or (day == today and clock >= "15:30" and not close_tripped))),
                         reverse=True)
         candidates = [day for day in closed if pending(targets.get(day, {}), day) and
                       not source_held(targets.get(day, {}))]
         # The explicit 07:00 trigger may bootstrap yesterday after a broken run.
         # Watchdog does not repeatedly dispatch unknown historical days.
-        if not candidates and phase == "catchup" and closed and closed[0] not in targets:
-            candidates = [closed[0]]
+        if phase == "catchup" and closed and closed[0] not in targets:
+            candidates.insert(0, closed[0])
         if not candidates:
             if priority_retry_deferred:
                 return None, "source_retry_not_due"
             if opening_tripped:
                 return None, "opening_failure_limit"
+            if close_tripped:
+                return None, "close_failure_limit"
             if any(pending(targets.get(day, {}), day) and source_held(targets.get(day, {})) for day in closed):
                 return None, "source_evidence_required"
             return None, "no_known_backlog"

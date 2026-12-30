@@ -506,9 +506,21 @@ def run(args, publisher):
     def persist():
         threshold = (began.date()-timedelta(days=7)).isoformat()
         for cached_day, saved in cache['targets'].items():
-            if cached_day < threshold and saved.get('summary', {}).get('dataComplete'):
+            if cached_day == day or cached_day >= threshold:
+                continue
+            summary = saved.get('summary', {})
+            if summary.get('dataComplete'):
                 for field in ('openings', 'openingNoTrade', 'openingAttempts', 'attempts', 'universe'):
                     saved.pop(field, None)
+            elif refresh.all_sources_held(summary):
+                for field in ('openings', 'openingNoTrade', 'openingAttempts', 'universe'):
+                    saved.pop(field, None)
+                held = {code: attempt for code, attempt in saved.get('attempts', {}).items()
+                        if refresh.source_held(attempt, code, cached_day)}
+                if held:
+                    saved['attempts'] = held
+                else:
+                    saved.pop('attempts', None)
         cache['updatedAt'] = now().isoformat()
         collect.write_json(out/'refresh-state.json', cache)
 

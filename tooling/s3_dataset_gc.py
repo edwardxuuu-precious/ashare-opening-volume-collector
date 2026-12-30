@@ -40,9 +40,10 @@ PRIVATE = 'collector/chips/'
 RAW = PRIVATE + 'raw/'
 MODEL = PRIVATE + 'model/'
 MODEL_SHARDS = PRIVATE + 'model-shards/'
+RECOVERY = PRIVATE + 'recovery/'
 STATE = PRIVATE + 'state.json'
 ANNOTATIONS = WORKBENCH + 'annotations/'
-CONTROL_PREFIXES = (ANNOTATIONS, MODEL, MODEL_SHARDS)
+CONTROL_PREFIXES = (ANNOTATIONS, MODEL, MODEL_SHARDS, RECOVERY)
 PUBLICATION = CHIPS + 'concentration-publication.json'
 # src/lib/video-space.ts (f251f47) stores fixed chip/ETF examples here.
 # They have no per-generation projection manifest or batch document.
@@ -135,7 +136,7 @@ class Store:
             args['ContinuationToken'] = token
 
     def read(self, key, etag=None, *, optional=False, expected_sha=None, expected_size=None):
-        limit = 128 * 1024 * 1024 if key == STATE or key.startswith(PRIVATE + 'recovery/') else 24 * 1024 * 1024
+        limit = 128 * 1024 * 1024 if key == STATE or key.startswith(RECOVERY) else 24 * 1024 * 1024
         if key.startswith(MODEL_SHARDS):
             limit = 256 * 1024 * 1024
         # StreamingBody failures after the headers aren't retried by the SDK.
@@ -299,7 +300,7 @@ def validate_control(key, doc):
               and source.get('active_slot') == doc.get('dataset_id')
               and doc.get('payload_key') == f"{CHIPS}{doc.get('dataset_id')}/concentration-two-v1.json", key)
     elif key.endswith('status.json'):
-        allowed = {CHIPS: ('RUNNING', 'PAUSED_BUDGET', 'SOURCE_UNAVAILABLE', 'COMMITTED'),
+        allowed = {CHIPS: ('RUNNING', 'PAUSED_BUDGET', 'PAUSED_WORKER_TIMEOUT', 'SOURCE_UNAVAILABLE', 'COMMITTED'),
                    CYCLE: ('partial', 'ready', 'failed'),
                    WORKBENCH: ('RUNNING', 'COMPLETE', 'PARTIAL', 'FAILED')}
         check(doc.get('state') in allowed.get(prefix, ('RUNNING', 'SOURCE_PENDING', 'COMMITTED', 'FAILED')), key)
@@ -450,6 +451,14 @@ class Plan:
         visited = set()
         for key, item in self.inv.controls.items():
             if key in LEASES or key.startswith((MODEL, MODEL_SHARDS)):
+                continue
+            if key.startswith(RECOVERY):
+                check(re.fullmatch(r'collector/chips/recovery/[0-9a-f]{16}-[0-9a-f]{12}\.json', key), key)
+                if key not in self.inspected:
+                    self.inspected.add(key)
+                    doc = self.store.read(key, item.etag)
+                    validate_control(STATE, doc)
+                    self.links(CHIPS, doc, key)
                 continue
             doc = self.store.read(key, item.etag)
             validate_control(key, doc)
