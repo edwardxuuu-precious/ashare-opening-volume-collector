@@ -284,6 +284,18 @@ SCHEMAS = {
 }
 
 
+def recovery_generation(key):
+    match = re.fullmatch(r'collector/chips/recovery/([0-9a-f]{16})-[0-9a-f]{12}\.json', key)
+    check(match is not None, key)
+    return match[1]
+
+
+def validate_recovery(key, doc):
+    expected = recovery_generation(key)
+    validate_control(STATE, doc)
+    check(doc.get('dataset_id') == expected, f'recovery identity mismatch: {key}')
+
+
 def validate_control(key, doc):
     if key.startswith(ANNOTATIONS):
         check(doc.get('schema') == 'stock.golden.annotations.v1'
@@ -365,11 +377,13 @@ class Plan:
             elif field == 'reused_from_generation':
                 self.pin(RAW, value, key)
             elif field == 'quote_refresh_parent_checkpoint':
-                check(re.fullmatch(r'collector/chips/recovery/[0-9a-f]{16}-[0-9a-f]{12}\.json', value), key)
+                check(isinstance(value, str), key)
+                recovery_generation(value)
                 if value not in self.inspected:
                     self.inspected.add(value)
-                    parent = self.store.read(value)
-                    validate_control(STATE, parent)
+                    item = self.inv.controls.get(value)
+                    parent = self.store.read(value, item.etag if item else None)
+                    validate_recovery(value, parent)
                     self.links(CHIPS, parent, value)
             elif isinstance(value, str) and value.startswith(('data/', RAW)):
                 target, gen, _ = family(value)
@@ -453,11 +467,11 @@ class Plan:
             if key in LEASES or key.startswith((MODEL, MODEL_SHARDS)):
                 continue
             if key.startswith(RECOVERY):
-                check(re.fullmatch(r'collector/chips/recovery/[0-9a-f]{16}-[0-9a-f]{12}\.json', key), key)
+                recovery_generation(key)
                 if key not in self.inspected:
                     self.inspected.add(key)
                     doc = self.store.read(key, item.etag)
-                    validate_control(STATE, doc)
+                    validate_recovery(key, doc)
                     self.links(CHIPS, doc, key)
                 continue
             doc = self.store.read(key, item.etag)

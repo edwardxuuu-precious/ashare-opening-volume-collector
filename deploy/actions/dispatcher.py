@@ -160,7 +160,13 @@ def choose_work(status, phase, now, attempts=None):
 
     # Today's prefetch has priority, but it never publishes an unclosed daily ratio.
     opening_tripped = False
-    close_tripped = False
+    close_target = targets.get(today, {})
+    close_tripped = bool(
+        attempts and is_trading and clock >= "15:30" and phase in ("close", "watchdog", "catchup")
+        and not target_complete(close_target, today)
+        and not (phase != "close" and first_pass_complete(close_target))
+        and phase_blocked("close", attempts.get(attempt_key("close", today, today), {}), close_target)
+    )
     if is_trading and "09:50" <= clock < "15:20" and phase in ("opening", "watchdog"):
         target = targets.get(today, {})
         if target.get("openingComplete") is not True:
@@ -176,15 +182,13 @@ def choose_work(status, phase, now, attempts=None):
         else:
             selected = None
     elif is_trading and clock >= "15:30" and phase in ("close", "watchdog"):
-        target = targets.get(today, {})
-        if not target_complete(target, today) and not (phase == "watchdog" and first_pass_complete(target)):
-            if attempts and phase_blocked("close", attempts.get(attempt_key("close", today, today), {}), target):
+        if not target_complete(close_target, today) and not (phase == "watchdog" and first_pass_complete(close_target)):
+            if close_tripped:
                 if phase == "close":
                     return None, "close_failure_limit"
-                close_tripped = True
                 selected = None
             else:
-                selected = ("close", today, target, "23:55")
+                selected = ("close", today, close_target, "23:55")
         elif phase == "close":
             return None, "data_complete"
         else:

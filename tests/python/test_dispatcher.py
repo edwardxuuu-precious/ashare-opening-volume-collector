@@ -556,9 +556,10 @@ class DispatcherExecutionTests(unittest.TestCase):
         attempts = {"close:" + day: {"failures": 5, "backlog": {"unprocessedCount": 2, "pendingCount": 2, "priceMissing": 0}}}
         self.assertEqual(choose_work(saved, "close", at("16:00", day), attempts),
                          (None, "close_failure_limit"))
-        work, reason = choose_work(saved, "watchdog", at("16:00", day), attempts)
-        self.assertEqual(reason, "due")
-        self.assertEqual((work["phase"], work["target_date"]), ("catchup", prev))
+        for phase in ("watchdog", "catchup"):
+            work, reason = choose_work(saved, phase, at("16:00", day), attempts)
+            self.assertEqual(reason, "due", phase)
+            self.assertEqual((work["phase"], work["target_date"]), ("catchup", prev), phase)
 
         s3, github = MemoryS3(saved), FakeGitHub()
         s3.data[STATE_KEY] = {"attempts": dict(attempts)}
@@ -571,8 +572,14 @@ class DispatcherExecutionTests(unittest.TestCase):
 
         saved["targets"][prev] = {"dataComplete": False, "pendingCount": 1, "sourceBlockedCount": 1,
                                   "unprocessedCount": 0, "retryableCount": 0, "automaticActionableCount": 0}
-        self.assertEqual(choose_work(saved, "watchdog", at("16:00", day), attempts),
-                         (None, "close_failure_limit"))
+        for phase in ("watchdog", "catchup"):
+            self.assertEqual(choose_work(saved, phase, at("16:00", day), attempts),
+                             (None, "close_failure_limit"), phase)
+            s3_blocked = MemoryS3(saved)
+            s3_blocked.data[STATE_KEY] = {"attempts": dict(attempts)}
+            self.assertEqual(dispatch_once({"phase": phase}, s3_blocked, "bucket", self.fail, at("16:00", day)),
+                             {"dispatched": False, "reason": "close_failure_limit"}, phase)
+            self.assertFalse(s3_blocked.writes)
         close_target["unprocessedCount"] = 1
         work, reason = choose_work(saved, "watchdog", at("16:00", day), attempts)
         self.assertEqual(reason, "due")

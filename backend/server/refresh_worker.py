@@ -513,7 +513,7 @@ def run(args, publisher):
                 for field in ('openings', 'openingNoTrade', 'openingAttempts', 'attempts', 'universe'):
                     saved.pop(field, None)
             elif refresh.all_sources_held(summary):
-                for field in ('openings', 'openingNoTrade', 'openingAttempts', 'universe'):
+                for field in ('openings', 'openingNoTrade', 'openingAttempts'):
                     saved.pop(field, None)
                 held = {code: attempt for code, attempt in saved.get('attempts', {}).items()
                         if refresh.source_held(attempt, code, cached_day)}

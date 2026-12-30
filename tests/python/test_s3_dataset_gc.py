@@ -498,7 +498,30 @@ class DatasetGC(unittest.TestCase):
         self.assertNotIn(recovery, self.s3.reads)
 
         self.s3.save(f'{gc.PRIVATE}recovery/unexpected.json', dict(dataset_id=C, active_slot=C, rows={}))
+        self.s3.reads.clear()
         with self.assertRaises(gc.Unsafe):
+            self.plan()
+        self.assertNotIn(f'{gc.PRIVATE}recovery/unexpected.json', self.s3.reads)
+        del self.s3.files[f'{gc.PRIVATE}recovery/unexpected.json']
+
+        out_of_prefix = 'data/chips/daily/out-of-prefix.json'
+        self.s3.save(out_of_prefix, dict(dataset_id=C, active_slot=C, rows={}))
+        self.s3.save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={},
+                                    quote_refresh_parent_checkpoint=out_of_prefix), compress=True)
+        self.s3.reads.clear()
+        with self.assertRaises(gc.Unsafe):
+            self.plan()
+        self.assertNotIn(out_of_prefix, self.s3.reads)
+        del self.s3.files[out_of_prefix]
+        self.s3.save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={}), compress=True)
+
+        mismatched = f'{gc.PRIVATE}recovery/{C}-cccccccccccc.json'
+        self.s3.save(mismatched, dict(dataset_id=D, active_slot=D, rows={}), compress=True)
+        with self.assertRaisesRegex(gc.Unsafe, 'recovery identity mismatch'):
+            self.plan()
+        self.s3.save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={},
+                                    quote_refresh_parent_checkpoint=mismatched), compress=True)
+        with self.assertRaisesRegex(gc.Unsafe, 'recovery identity mismatch'):
             self.plan()
 
     def test_projection_previous_transitive_archives_trend_and_frozen_consumers(self):

@@ -212,15 +212,25 @@ class RefreshWorkerTests(unittest.TestCase):
         cache = self.read('refresh-state.json')
         worker.validate_cache(cache)
         pruned = cache['targets'][aged_held]
-        for field in ('openings', 'openingNoTrade', 'openingAttempts', 'universe'):
+        for field in ('openings', 'openingNoTrade', 'openingAttempts'):
             self.assertNotIn(field, pruned)
+        self.assertEqual(len(pruned['universe']), 5585)
         self.assertEqual(list(pruned['attempts']), [held_code])
         self.assertTrue(worker.refresh.source_held(pruned['attempts'][held_code], held_code, aged_held))
         self.assertTrue(worker.refresh.all_sources_held(pruned['summary']))
 
+        reopened_catalog = dict(asOf=today, total=2, rows=[
+            dict(code=held_code, name='Fixture ' + held_code),
+            dict(code='999999', name='New Listing'),
+        ])
+        _, reopened_items = worker.ensure_target(cache, aged_held, reopened_catalog, {}, today)
+        self.assertEqual(len(reopened_items), 5585)
+        self.assertNotIn('999999', {item['code'] for item in reopened_items})
+
         bj_pruned = cache['targets'][aged_bj]
-        for field in ('openings', 'openingNoTrade', 'openingAttempts', 'universe', 'attempts'):
+        for field in ('openings', 'openingNoTrade', 'openingAttempts', 'attempts'):
             self.assertNotIn(field, bj_pruned)
+        self.assertEqual([item['code'] for item in bj_pruned['universe']], ['920023'])
 
         active_cache = self.read('refresh-state.json')
         active_cache['targets'][aged_active] = dict(
