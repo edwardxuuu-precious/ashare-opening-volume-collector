@@ -153,7 +153,9 @@ class RetryCosts(unittest.TestCase):
 
     def test_stalled_opening_stops_but_durable_progress_reopens(self):
         today = '2026-12-29'
-        limit = getattr(dispatcher, 'OPENING_FAILURE_LIMIT', 3)
+        limit = dispatcher.OPENING_FAILURE_LIMIT
+        self.assertIs(type(limit), int)
+        self.assertTrue(0 < limit <= 3)
         target = dict(openingComplete=False, openingUnprocessedCount=1, openingMissingCount=2)
         status = dict(calendarDates=[DAY, today], calendarValidThrough='2026-12-31', targets={today: target})
         attempt = dict(failures=limit-1, backlog=dict(openingUnprocessedCount=1, openingMissingCount=2))
@@ -170,8 +172,6 @@ class RetryCosts(unittest.TestCase):
         self.assertEqual(choose('opening')[0]['phase'], 'opening')
         target.update(openingUnprocessedCount=1, openingMissingCount=1)
         self.assertEqual(choose('opening')[0]['phase'], 'opening')
-        self.assertIs(type(getattr(dispatcher, 'OPENING_FAILURE_LIMIT', None)), int)
-        self.assertTrue(0 < dispatcher.OPENING_FAILURE_LIMIT <= 3)
 
     def test_same_day_catchup_does_not_block_t_plus_1_observation_window(self):
         today, tomorrow = '2026-12-29', '2026-12-30'

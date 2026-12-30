@@ -408,7 +408,6 @@ class DispatcherExecutionTests(unittest.TestCase):
                          {"dispatched": False, "reason": "catchup_failure_limit"})
         self.assertEqual(len(s3.writes), writes_before)
 
-        # T+1 must dispatch under catchup:<day> so refresh.py can accrue sourceObservation.
         t1_times = [at(clock, next_day) for clock in ("07:00", "07:40", "08:20", "09:00", "10:00", "10:40")]
         for index, stamp in enumerate(t1_times[:-1]):
             res = dispatch_once({}, s3, "bucket", lambda: github, stamp)
@@ -481,12 +480,10 @@ class DispatcherExecutionTests(unittest.TestCase):
         self.assertTrue(dispatched["dispatched"])
         self.assertEqual((dispatched["phase"], dispatched["targetDate"]), ("catchup", prev))
 
-        # Source-held history must not mask opening_failure_limit on watchdog.
         saved["targets"][prev] = {"dataComplete": False, "pendingCount": 1, "sourceBlockedCount": 1,
                                   "unprocessedCount": 0, "retryableCount": 0, "automaticActionableCount": 0}
         self.assertEqual(choose_work(saved, "watchdog", at("10:00", day), attempts),
                          (None, "opening_failure_limit"))
-        # Durable openingUnprocessedCount progress reopens opening priority.
         opening_target["openingUnprocessedCount"] = 1
         work, reason = choose_work(saved, "watchdog", at("10:00", day), attempts)
         self.assertEqual(reason, "due")
