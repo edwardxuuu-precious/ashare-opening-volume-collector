@@ -173,6 +173,38 @@ class RetryCosts(unittest.TestCase):
         target.update(openingUnprocessedCount=1, openingMissingCount=1)
         self.assertEqual(choose('opening')[0]['phase'], 'opening')
 
+    def test_stalled_close_stops_but_durable_progress_reopens(self):
+        today = '2026-12-29'
+        limit = getattr(dispatcher, 'CLOSE_FAILURE_LIMIT', 5)
+        target = dict(dataComplete=False, firstPassComplete=False, unprocessedCount=1, pendingCount=2, priceMissing=1)
+        status = dict(calendarDates=[DAY, today], calendarValidThrough='2026-12-31', targets={today: target})
+        attempt = dict(failures=limit-1, backlog=dict(unprocessedCount=1, pendingCount=2, priceMissing=1))
+        def choose(phase='close'):
+            return dispatcher.choose_work(status, phase, at(today+'T16:05'), {'close:'+today: attempt})
+        self.assertEqual(choose()[0]['phase'], 'close')
+        attempt['failures'] += 1
+        target.update(lastAttemptedAt=today+'T16:00:00+08:00', retryableCount=1)
+        self.assertEqual(choose('close'), (None, 'close_failure_limit'))
+        self.assertEqual(choose('watchdog'), (None, 'close_failure_limit'))
+        target.update(unprocessedCount=0, pendingCount=3, priceMissing=1)
+        self.assertEqual(choose('close'), (None, 'close_failure_limit'))
+        target.update(unprocessedCount=1, pendingCount=1, priceMissing=1)
+        self.assertEqual(choose('close')[0]['phase'], 'close')
+        self.assertIs(type(getattr(dispatcher, 'CLOSE_FAILURE_LIMIT', None)), int)
+        self.assertTrue(0 < dispatcher.CLOSE_FAILURE_LIMIT <= 5)
+
+    def test_successful_exit_rejects_failed_or_timed_out_completed_runs(self):
+        for outcome in ('completed', 'no_work', 'validated'):
+            with self.subTest(outcome=outcome):
+                self.assertFalse(actions_runner.successful_exit(dict(outcome=outcome, workerExitCode=1)))
+                self.assertFalse(actions_runner.successful_exit(
+                    dict(outcome=outcome, workerExitCode=-9, budgetExhausted=True)))
+                self.assertFalse(actions_runner.successful_exit(
+                    dict(outcome=outcome, workerExitCode=0, budgetExhausted=True)))
+        self.assertFalse(actions_runner.successful_exit(dict(status='completed', workerExitCode=1)))
+        self.assertFalse(actions_runner.successful_exit(dict(status='completed', budgetExhausted=True)))
+        self.assertTrue(actions_runner.successful_exit(dict(outcome='completed', workerExitCode=0)))
+
     def test_same_day_catchup_does_not_block_t_plus_1_observation_window(self):
         today, tomorrow = '2026-12-29', '2026-12-30'
         target = dict(dataComplete=False, firstPassComplete=True, unprocessedCount=0, pendingCount=1, priceMissing=0)

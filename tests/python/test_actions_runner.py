@@ -624,6 +624,38 @@ class ActionsExecutionTests(unittest.TestCase):
         self.assertEqual(result['outcome'],'incomplete_checkpointed')
         self.assertFalse(runner.successful_exit(result))
 
+    def test_failed_or_timed_out_worker_never_reports_completed_from_stale_state(self):
+        cases = (
+            ('close_crash', dict(dates=[DAY], phase='close', targetDate=DAY,
+                                 dataComplete=True, priceDataComplete=True, exitReason='completed'),
+             (1, False), 'failed'),
+            ('opening_crash', dict(dates=[DAY], phase='opening', targetDate=DAY,
+                                   openingComplete=True, exitReason='completed'),
+             (1, False), 'failed'),
+            ('noop_crash', dict(dates=[DAY], phase='close', targetDate=DAY, noOp=True),
+             (1, False), 'failed'),
+            ('close_timeout', dict(dates=[DAY], phase='close', targetDate=DAY,
+                                   dataComplete=True, priceDataComplete=True, exitReason='completed'),
+             (-9, True), 'incomplete_checkpointed'),
+        )
+        transfer = SimpleNamespace(TransferConfig=lambda **kwargs: kwargs)
+        for label, stale_state, worker_result, expected_outcome in cases:
+            with self.subTest(case=label):
+                client = FakeS3()
+                sha = fixture(client)
+                receipt = dict(version=1, bucket=BUCKET, receipts={runner.ARCHIVE_KEY: dict(sha256=sha)})
+                client.set(runner.STATE_KEY, dict(version=1, bucket=BUCKET, checkpointSha256=sha,
+                                                  workerState=stale_state, publisherState=receipt))
+                args = SimpleNamespace(root=str(self.root / label), bucket=BUCKET, mode='auto',
+                                       max_minutes=20, region='us-east-1')
+                with patch.dict('sys.modules', {'boto3.s3.transfer': transfer}):
+                    result = runner.run(args, client, executor=lambda _opt, _log: worker_result,
+                                        minimum_universe=1)
+                self.assertEqual(result['outcome'], expected_outcome)
+                self.assertEqual(result['workerExitCode'], worker_result[0])
+                self.assertEqual(result['budgetExhausted'], worker_result[1])
+                self.assertFalse(runner.successful_exit(result))
+
     def test_source_or_publication_failure_is_not_an_expected_budget_success(self):
         self.assertFalse(runner.successful_exit(dict(status='paused',checkpointSaved=True,expectedPause=False)))
         self.assertFalse(runner.successful_exit(dict(status='paused',checkpointSaved=True,expectedPause=False,workerExitCode=1)))

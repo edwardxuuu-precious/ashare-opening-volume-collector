@@ -165,6 +165,83 @@ class RefreshWorkerTests(unittest.TestCase):
         self.assertIsNone(published['first15Volume'])
         self.assertIsNone(published['ratio'])
 
+    def test_aged_all_sources_held_target_prunes_completed_stocks_keeping_hold_proofs(self):
+        aged_held, aged_bj, aged_active, recent, today = (
+            '2026-09-10', '2026-09-09', '2026-09-11', '2026-09-28', '2026-09-29')
+        self.clock = Clock(today + 'T07:00:00+08:00')
+        held_code = '000001'
+        obs_time = datetime.fromisoformat('2026-09-14T07:00:00+08:00')
+        observation = dict(version=1, provider='sina', kind='target_opening_absent',
+                           code=held_code, date=aged_held, dailyVolume=100, targetTime='09:45:00',
+                           responseRows=1, responseEmpty=False)
+        held_attempt = {}
+        for i in range(3):
+            held_attempt = worker.refresh.commit_attempt(
+                held_attempt, obs_time + timedelta(hours=i), False, observation)
+        self.assertTrue(worker.refresh.source_held(held_attempt, held_code, aged_held))
+
+        held_summary = dict(dataComplete=False, pendingCount=1, sourceBlockedCount=1,
+                            unprocessedCount=0, retryableCount=0, automaticActionableCount=0,
+                            firstPassComplete=True, priceDataComplete=True)
+        bulk_codes = [f'{i:06d}' for i in range(1, 5586)]
+        aged_attempts = {code: dict(committed=True, failures=0) for code in bulk_codes[1:]}
+        aged_attempts[held_code] = held_attempt
+        aged_universe = [dict(code=code, name='Fixture ' + code) for code in bulk_codes]
+        aged_openings = {code: 10 for code in bulk_codes[1:]}
+        aged_opening_attempts = {code: dict(committed=True, failures=0) for code in bulk_codes}
+
+        self.write('refresh-state.json', dict(version=1, targets={
+            aged_held: dict(date=aged_held, summary=dict(held_summary), universe=aged_universe,
+                            openings=aged_openings, openingAttempts=aged_opening_attempts,
+                            attempts=aged_attempts),
+            aged_bj: dict(date=aged_bj, summary=dict(held_summary),
+                          universe=[dict(code='920023', name='Fixture 920023')],
+                          openings={'920023': 10},
+                          openingAttempts={'920023': dict(committed=True, failures=0)},
+                          attempts={'920023': dict(committed=True, failures=0)}),
+            aged_active: dict(date=aged_active, summary=dict(held_summary),
+                              universe=[dict(code=held_code, name='Fixture ' + held_code)],
+                              openings={held_code: 10},
+                              openingAttempts={held_code: dict(committed=True, failures=0)},
+                              attempts={held_code: dict(committed=True, failures=0)}),
+        }))
+        self.codes = (held_code,)
+        calendar_dates = [aged_bj, aged_held, aged_active, recent, today]
+        self.assertEqual(self.run_worker(target=recent, calendar_dates=calendar_dates), 0)
+
+        cache = self.read('refresh-state.json')
+        worker.validate_cache(cache)
+        pruned = cache['targets'][aged_held]
+        for field in ('openings', 'openingNoTrade', 'openingAttempts', 'universe'):
+            self.assertNotIn(field, pruned)
+        self.assertEqual(list(pruned['attempts']), [held_code])
+        self.assertTrue(worker.refresh.source_held(pruned['attempts'][held_code], held_code, aged_held))
+        self.assertTrue(worker.refresh.all_sources_held(pruned['summary']))
+
+        bj_pruned = cache['targets'][aged_bj]
+        for field in ('openings', 'openingNoTrade', 'openingAttempts', 'universe', 'attempts'):
+            self.assertNotIn(field, bj_pruned)
+
+        active_cache = self.read('refresh-state.json')
+        active_cache['targets'][aged_active] = dict(
+            date=aged_active, summary=dict(held_summary),
+            universe=[dict(code=held_code, name='Fixture ' + held_code)],
+            openings={held_code: 10},
+            openingAttempts={held_code: dict(committed=True, failures=0)},
+            attempts={held_code: dict(committed=True, failures=0)})
+        self.write('refresh-state.json', active_cache)
+        saved_active = row(held_code, status='missing', first15Volume=None, ratio=None,
+                           open=9.8, high=10.3, low=9.7, close=10.0,
+                           priceStatus='available', priceSourceProvider='sina',
+                           pctChange=None, amplitude=None)
+        self.write(aged_active + '.json', dict(date=aged_active, universeTotal=1, rows=[saved_active]))
+        self.assertEqual(self.run_worker(
+            handler=lambda task: result(task[0]['code'], row=saved_active, opening=None),
+            target=aged_active, calendar_dates=calendar_dates), 0)
+        after_active = self.read('refresh-state.json')['targets'][aged_active]
+        self.assertIn('universe', after_active)
+        self.assertIn(held_code, after_active['attempts'])
+
     def test_historical_bj_zero_without_explanation_requires_evidence_not_cutoff(self):
         day, code = '2026-12-07', '920023'
         self.clock = Clock('2026-12-27T07:00:00+08:00')

@@ -165,6 +165,32 @@ class DispatcherDecisionTests(unittest.TestCase):
         self.assertEqual(choose_work(saved, "catchup", at("07:00", "2026-09-27")),
                          (None, "no_known_backlog"))
 
+    def test_catchup_bootstrap_not_starved_by_deferred_or_tripped_older_history(self):
+        day, missing_prev, old = "2026-09-08", "2026-09-07", "2026-09-04"
+        deferred = status(targets={old: {"dataComplete": False, "nextRetryAt": "2026-09-08T10:00:00+08:00"}})
+        work, reason = choose_work(deferred, "catchup", at("07:00", day))
+        self.assertEqual(reason, "due")
+        self.assertEqual((work["phase"], work["target_date"]), ("catchup", missing_prev))
+        self.assertEqual(choose_work(deferred, "watchdog", at("07:00", day)), (None, "source_retry_not_due"))
+
+        tripped = status(targets={old: {"dataComplete": False, "pendingCount": 2}})
+        attempts = {"catchup:" + old: {"failures": CATCHUP_FAILURE_LIMIT, "backlog": {"pendingCount": 2}}}
+        work, reason = choose_work(tripped, "catchup", at("07:00", day), attempts)
+        self.assertEqual(reason, "due")
+        self.assertEqual((work["phase"], work["target_date"]), ("catchup", missing_prev))
+        self.assertEqual(choose_work(tripped, "watchdog", at("07:00", day), attempts),
+                         (None, "catchup_failure_limit"))
+
+        due_old = status(targets={old: {"dataComplete": False, "pendingCount": 2,
+                                        "lastAttemptedAt": "2026-09-07T08:00:00+08:00"}})
+        work, reason = choose_work(due_old, "catchup", at("07:00", day))
+        self.assertEqual(reason, "due")
+        self.assertEqual(work["target_date"], missing_prev)
+
+        attempts["catchup:" + missing_prev] = {"failures": CATCHUP_FAILURE_LIMIT}
+        self.assertEqual(choose_work(tripped, "catchup", at("07:00", day), attempts),
+                         (None, "catchup_failure_limit"))
+
     def test_automatic_window_matches_runner_at_month_ends_and_shanghai_date(self):
         from backend.scripts.retention import six_month_start
         for today in ("2026-09-27", "2026-08-31", "2024-08-31", "2026-03-31", "2026-01-31"):
@@ -488,6 +514,69 @@ class DispatcherExecutionTests(unittest.TestCase):
         work, reason = choose_work(saved, "watchdog", at("10:00", day), attempts)
         self.assertEqual(reason, "due")
         self.assertEqual((work["phase"], work["target_date"]), ("opening", day))
+
+    def test_stalled_close_stops_without_token_or_write_until_durable_progress(self):
+        day = "2026-09-08"
+        s3 = MemoryS3(status(targets={
+            day: {"dataComplete": False, "firstPassComplete": False,
+                  "unprocessedCount": 2, "pendingCount": 2, "priceMissing": 1},
+        }))
+        github = FakeGitHub()
+        stamps = [at(clock, day) for clock in ("15:30", "16:10", "16:50", "17:30", "18:10", "18:50")]
+        for index, stamp in enumerate(stamps[:-1]):
+            res = dispatch_once({}, s3, "bucket", lambda: github, stamp)
+            self.assertTrue(res["dispatched"], index)
+            self.assertEqual((res["phase"], res["targetDate"]), ("close", day))
+            github.runs[res["runId"]] = {"status": "completed", "conclusion": "failure",
+                                         "updated_at": (stamp + timedelta(minutes=2)).isoformat()}
+        stopped = dispatch_once({}, s3, "bucket", lambda: github, stamps[-1])
+        self.assertEqual(stopped, {"dispatched": False, "reason": "close_failure_limit"})
+        self.assertEqual(len(github.dispatched), 5)
+        writes_before = len(s3.writes)
+        for phase in ("close", "watchdog"):
+            self.assertEqual(dispatch_once({"phase": phase}, s3, "bucket", self.fail, at("19:30", day)),
+                             {"dispatched": False, "reason": "close_failure_limit"})
+        self.assertEqual(len(s3.writes), writes_before)
+        s3.data["collector/refresh-status.json"]["targets"][day].update(unprocessedCount=1, pendingCount=1)
+        reopened = dispatch_once({"phase": "watchdog"}, s3, "bucket", lambda: github, at("19:30", day))
+        self.assertTrue(reopened["dispatched"])
+        self.assertEqual((reopened["phase"], reopened["targetDate"]), ("close", day))
+        record = s3.data[STATE_KEY]["attempts"]["close:" + day]
+        self.assertEqual(record["failures"], 0)
+        self.assertEqual(record["backlog"], {"unprocessedCount": 1, "pendingCount": 1, "priceMissing": 1})
+
+    def test_tripped_close_lets_watchdog_fall_through_to_due_history_not_today_catchup(self):
+        day, prev = "2026-09-08", "2026-09-07"
+        close_target = {"dataComplete": False, "firstPassComplete": False,
+                        "unprocessedCount": 2, "pendingCount": 2, "priceMissing": 0}
+        saved = status(targets={
+            day: close_target,
+            prev: {"dataComplete": False, "pendingCount": 2},
+        })
+        attempts = {"close:" + day: {"failures": 5, "backlog": {"unprocessedCount": 2, "pendingCount": 2, "priceMissing": 0}}}
+        self.assertEqual(choose_work(saved, "close", at("16:00", day), attempts),
+                         (None, "close_failure_limit"))
+        work, reason = choose_work(saved, "watchdog", at("16:00", day), attempts)
+        self.assertEqual(reason, "due")
+        self.assertEqual((work["phase"], work["target_date"]), ("catchup", prev))
+
+        s3, github = MemoryS3(saved), FakeGitHub()
+        s3.data[STATE_KEY] = {"attempts": dict(attempts)}
+        self.assertEqual(dispatch_once({"phase": "close"}, s3, "bucket", self.fail, at("16:00", day)),
+                         {"dispatched": False, "reason": "close_failure_limit"})
+        self.assertFalse(s3.writes)
+        dispatched = dispatch_once({"phase": "watchdog"}, s3, "bucket", lambda: github, at("16:00", day))
+        self.assertTrue(dispatched["dispatched"])
+        self.assertEqual((dispatched["phase"], dispatched["targetDate"]), ("catchup", prev))
+
+        saved["targets"][prev] = {"dataComplete": False, "pendingCount": 1, "sourceBlockedCount": 1,
+                                  "unprocessedCount": 0, "retryableCount": 0, "automaticActionableCount": 0}
+        self.assertEqual(choose_work(saved, "watchdog", at("16:00", day), attempts),
+                         (None, "close_failure_limit"))
+        close_target["unprocessedCount"] = 1
+        work, reason = choose_work(saved, "watchdog", at("16:00", day), attempts)
+        self.assertEqual(reason, "due")
+        self.assertEqual((work["phase"], work["target_date"]), ("close", day))
 
     def test_expired_backlog_does_not_mint_token_write_ledger_or_dispatch(self):
         s3 = MemoryS3(status(calendarDates=["2026-03-06", "2026-09-24", "2026-09-28"],
