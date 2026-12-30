@@ -21,6 +21,18 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 STATE_KEY = "collector/dispatcher-state.json"
 BACKOFF_MINUTES = (5, 15, 30)
 CATCHUP_FAILURE_LIMIT = 5
+OPENING_FAILURE_LIMIT = 3
+CLOSE_FAILURE_LIMIT = 5
+PHASE_FAILURE_LIMITS = {
+    "catchup": CATCHUP_FAILURE_LIMIT,
+    "opening": OPENING_FAILURE_LIMIT,
+    "close": CLOSE_FAILURE_LIMIT,
+}
+PHASE_BACKLOG_KEYS = {
+    "catchup": ("unprocessedCount", "pendingCount", "priceMissing"),
+    "opening": ("openingUnprocessedCount", "openingMissingCount"),
+    "close": ("unprocessedCount", "pendingCount", "priceMissing"),
+}
 ACTIVE_STATUSES = ("in_progress", "queued", "waiting", "pending", "requested")
 # This Lambda ships without the collector package. Keep the rollout boundary
 # aligned with scripts.reconciliation.PRICE_REQUIRED_FROM (contract-tested).
@@ -83,9 +95,18 @@ def six_month_start(today):
     return date(year, month, min(current.day, calendar.monthrange(year, month)[1])).isoformat()
 
 
-def backlog(target):
+def attempt_key(phase, day, today):
+    return "catchup:" + day + ":same-day" if phase == "catchup" and day == today else phase + ":" + day
+
+
+def post_day_catchup_date(key):
+    parts = key.split(":")
+    return parts[1] if len(parts) == 2 and parts[0] == "catchup" else None
+
+
+def backlog(target, phase="catchup"):
     # Count only durable gaps. Attempt timestamps advance even on an empty run.
-    return {key: target[key] for key in ("unprocessedCount", "pendingCount", "priceMissing")
+    return {key: target[key] for key in PHASE_BACKLOG_KEYS[phase]
             if type(target.get(key)) is int and target[key] >= 0}
 
 
@@ -95,9 +116,10 @@ def made_progress(record, current):
             before != current and all(current[k] <= before[k] for k in current))
 
 
-def catchup_blocked(record, target):
-    return (count(record.get("failures")) >= CATCHUP_FAILURE_LIMIT and
-            not made_progress(record, backlog(target)))
+def phase_blocked(phase, record, target):
+    limit = PHASE_FAILURE_LIMITS.get(phase)
+    return (limit is not None and count(record.get("failures")) >= limit and
+            not made_progress(record, backlog(target, phase)))
 
 
 def status_targets(status):
@@ -137,18 +159,36 @@ def choose_work(status, phase, now, attempts=None):
         return None, "before_close_refresh"
 
     # Today's prefetch has priority, but it never publishes an unclosed daily ratio.
+    opening_tripped = False
+    close_target = targets.get(today, {})
+    close_tripped = bool(
+        attempts and is_trading and clock >= "15:30" and phase in ("close", "watchdog", "catchup")
+        and not target_complete(close_target, today)
+        and not (phase != "close" and first_pass_complete(close_target))
+        and phase_blocked("close", attempts.get(attempt_key("close", today, today), {}), close_target)
+    )
     if is_trading and "09:50" <= clock < "15:20" and phase in ("opening", "watchdog"):
         target = targets.get(today, {})
         if target.get("openingComplete") is not True:
-            selected = ("opening", today, target, "15:20")
+            if attempts and phase_blocked("opening", attempts.get(attempt_key("opening", today, today), {}), target):
+                if phase == "opening":
+                    return None, "opening_failure_limit"
+                opening_tripped = True
+                selected = None
+            else:
+                selected = ("opening", today, target, "15:20")
         elif phase == "opening":
             return None, "opening_complete"
         else:
             selected = None
     elif is_trading and clock >= "15:30" and phase in ("close", "watchdog"):
-        target = targets.get(today, {})
-        if not target_complete(target, today) and not (phase == "watchdog" and first_pass_complete(target)):
-            selected = ("close", today, target, "23:55")
+        if not target_complete(close_target, today) and not (phase == "watchdog" and first_pass_complete(close_target)):
+            if close_tripped:
+                if phase == "close":
+                    return None, "close_failure_limit"
+                selected = None
+            else:
+                selected = ("close", today, close_target, "23:55")
         elif phase == "close":
             return None, "data_complete"
         else:
@@ -174,17 +214,21 @@ def choose_work(status, phase, now, attempts=None):
         # candidate here, including bootstrap, before it can use that exception.
         start = six_month_start(today)
         closed = sorted((day for day in dates if day >= start and
-                         (day < today or (day == today and clock >= "15:30"))),
+                         (day < today or (day == today and clock >= "15:30" and not close_tripped))),
                         reverse=True)
         candidates = [day for day in closed if pending(targets.get(day, {}), day) and
                       not source_held(targets.get(day, {}))]
         # The explicit 07:00 trigger may bootstrap yesterday after a broken run.
         # Watchdog does not repeatedly dispatch unknown historical days.
-        if not candidates and phase == "catchup" and closed and closed[0] not in targets:
-            candidates = [closed[0]]
+        if phase == "catchup" and closed and closed[0] not in targets:
+            candidates.insert(0, closed[0])
         if not candidates:
             if priority_retry_deferred:
                 return None, "source_retry_not_due"
+            if opening_tripped:
+                return None, "opening_failure_limit"
+            if close_tripped:
+                return None, "close_failure_limit"
             if any(pending(targets.get(day, {}), day) and source_held(targets.get(day, {})) for day in closed):
                 return None, "source_evidence_required"
             return None, "no_known_backlog"
@@ -193,8 +237,8 @@ def choose_work(status, phase, now, attempts=None):
         if not candidates:
             return None, "source_retry_not_due"
         if attempts:
-            candidates = [day for day in candidates if not catchup_blocked(
-                attempts.get("catchup:" + day, {}), targets.get(day, {}))]
+            candidates = [day for day in candidates if not phase_blocked(
+                "catchup", attempts.get(attempt_key("catchup", day, today), {}), targets.get(day, {}))]
             if not candidates:
                 return None, "catchup_failure_limit"
         # A latest-day provider hole must not consume every run forever. Rotate
@@ -306,7 +350,8 @@ def trim_ledger(ledger, now):
     ledger.update(version=2, updatedAt=iso(now))
     ledger["attempts"] = {key: value for key, value in ledger.get("attempts", {}).items()
                           if str(value.get("lastDispatchAt", ""))[:10] >= threshold or
-                          (key.startswith("catchup:") and start <= key[8:] <= today.isoformat()
+                          ((day := post_day_catchup_date(key)) is not None
+                           and start <= day <= today.isoformat()
                            and count(value.get("failures")) >= CATCHUP_FAILURE_LIMIT)}
 
 
@@ -396,15 +441,14 @@ def dispatch_once(event, s3, bucket, github_factory, now):
             raise ValueError("Invalid production writer lease")
         if expires > now.timestamp():
             return {"dispatched": False, "reason": "production_writer_active"}
+    today = now.astimezone(SHANGHAI).date().isoformat()
     ledger, etag = read_ledger(s3, bucket)
     attempts = ledger.setdefault("attempts", {})
-    if work["phase"] == "catchup":
-        # Only read the ledger for due work. Rotate past tripped dates before
-        # minting a token, including pre-upgrade records without a baseline.
+    if work["phase"] in PHASE_FAILURE_LIMITS:
         work, reason = choose_work(status, phase, now, attempts)
         if work is None:
             return {"dispatched": False, "reason": reason}
-    key = work["phase"] + ":" + work["target_date"]
+    key = attempt_key(work["phase"], work["target_date"], today)
     record = attempts.setdefault(key, {})
     next_attempt = instant(record.get("nextAttemptAt"))
     if next_attempt and now < next_attempt:
@@ -413,9 +457,9 @@ def dispatch_once(event, s3, bucket, github_factory, now):
     if github.active():
         return {"dispatched": False, "reason": "github_run_active"}
     progressed = False
-    if work["phase"] == "catchup":
+    if work["phase"] in PHASE_FAILURE_LIMITS:
         target = status_targets(status).get(work["target_date"], {})
-        current = backlog(target)
+        current = backlog(target, work["phase"])
         progressed = made_progress(record, current)
         if progressed:
             record["failures"] = 0
@@ -431,8 +475,8 @@ def dispatch_once(event, s3, bucket, github_factory, now):
             completed = instant(run.get("updated_at")) or now
             record["nextAttemptAt"] = iso(completed + timedelta(minutes=delay))
             etag = save_state(s3, bucket, ledger, etag)
-            if work["phase"] == "catchup" and record["failures"] >= CATCHUP_FAILURE_LIMIT:
-                return {"dispatched": False, "reason": "catchup_failure_limit"}
+            if (limit := PHASE_FAILURE_LIMITS.get(work["phase"])) and record["failures"] >= limit:
+                return {"dispatched": False, "reason": work["phase"] + "_failure_limit"}
             if now < instant(record["nextAttemptAt"]):
                 return {"dispatched": False, "reason": "failed_run_backoff", "nextAttemptAt": record["nextAttemptAt"]}
         else:

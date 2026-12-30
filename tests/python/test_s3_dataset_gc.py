@@ -452,6 +452,78 @@ class DatasetGC(unittest.TestCase):
         self.assertEqual(plan.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [J])
         self.assertEqual(plan.stats['frame_GET'], 7)
 
+    def test_chips_paused_worker_timeout_status_is_accepted(self):
+        self.s3.save(gc.CHIPS + 'status.json', dict(
+            schema='stock.chips.market.status.v1', state='PAUSED_WORKER_TIMEOUT', dataset_id=C))
+        self.s3.save(path(gc.CHIPS, C), frame(C))
+        self.s3.save(path(gc.RAW, C))
+        self.s3.save(path(gc.RAW, D))
+        plan = self.plan()
+        self.assertEqual(plan.summary()['prefixes'][gc.CHIPS]['reclaimable']['ids'], [])
+        self.assertEqual(plan.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [D])
+        self.assertIn(gc.CHIPS + 'status.json', plan.reasons[gc.CHIPS, C])
+
+        self.s3.save(gc.CHIPS + 'status.json', dict(
+            schema='stock.chips.market.status.v1', state='PAUSED_WORKER_TIMEOUT', dataset_id=None))
+        self.assertEqual(self.plan().summary()['prefixes'][gc.CHIPS]['reclaimable']['ids'], [C])
+
+    def test_unlinked_recovery_checkpoint_protects_dependencies_and_detects_drift(self):
+        recovery = f'{gc.PRIVATE}recovery/{C}-bbbbbbbbbbbb.json'
+        self.s3.save(recovery, dict(dataset_id=C, active_slot=C, previous_slot=D,
+                                    rows={CODE: dict(raw=path(gc.RAW, E))}), compress=True)
+        self.s3.save(path(gc.CHIPS, C), frame(C))
+        self.s3.save(path(gc.CHIPS, D), frame(D, reused_from_generation=F))
+        for gen in (C, D, E, F, G):
+            self.s3.save(path(gc.RAW, gen))
+        plan = self.plan()
+        self.assertEqual(plan.summary()['prefixes'][gc.CHIPS]['reclaimable']['ids'], [])
+        self.assertEqual(plan.summary()['prefixes'][gc.RAW]['reclaimable']['ids'], [G])
+        self.assertEqual(self.s3.reads.count(recovery), 1)
+        self.assertFalse(plan.changed_controls())
+
+        self.s3.save(recovery, dict(dataset_id=C, active_slot=C, rows={}), compress=True)
+        self.assertIn(recovery, plan.changed_controls())
+        with self.assertRaisesRegex(gc.Unsafe, 'control changed'):
+            plan.delete(Counter())
+        self.assertFalse(self.s3.deletes)
+
+        self.s3.reads.clear()
+        self.s3.save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={},
+                                    quote_refresh_parent_checkpoint=recovery), compress=True)
+        self.plan()
+        self.assertEqual(self.s3.reads.count(recovery), 1)
+
+        self.s3.reads.clear()
+        self.scoped('trend_volume', apply=False)
+        self.assertNotIn(recovery, self.s3.reads)
+
+        self.s3.save(f'{gc.PRIVATE}recovery/unexpected.json', dict(dataset_id=C, active_slot=C, rows={}))
+        self.s3.reads.clear()
+        with self.assertRaises(gc.Unsafe):
+            self.plan()
+        self.assertNotIn(f'{gc.PRIVATE}recovery/unexpected.json', self.s3.reads)
+        del self.s3.files[f'{gc.PRIVATE}recovery/unexpected.json']
+
+        out_of_prefix = 'data/chips/daily/out-of-prefix.json'
+        self.s3.save(out_of_prefix, dict(dataset_id=C, active_slot=C, rows={}))
+        self.s3.save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={},
+                                    quote_refresh_parent_checkpoint=out_of_prefix), compress=True)
+        self.s3.reads.clear()
+        with self.assertRaises(gc.Unsafe):
+            self.plan()
+        self.assertNotIn(out_of_prefix, self.s3.reads)
+        del self.s3.files[out_of_prefix]
+        self.s3.save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={}), compress=True)
+
+        mismatched = f'{gc.PRIVATE}recovery/{C}-cccccccccccc.json'
+        self.s3.save(mismatched, dict(dataset_id=D, active_slot=D, rows={}), compress=True)
+        with self.assertRaisesRegex(gc.Unsafe, 'recovery identity mismatch'):
+            self.plan()
+        self.s3.save(gc.STATE, dict(dataset_id=A, active_slot=A, rows={},
+                                    quote_refresh_parent_checkpoint=mismatched), compress=True)
+        with self.assertRaisesRegex(gc.Unsafe, 'recovery identity mismatch'):
+            self.plan()
+
     def test_projection_previous_transitive_archives_trend_and_frozen_consumers(self):
         save = self.s3.save
         root = dict(schema='stock.golden-projection.daily.manifest.v1', dataset_id=A,

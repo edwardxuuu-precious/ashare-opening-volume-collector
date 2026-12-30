@@ -1,4 +1,5 @@
 import _bootstrap
+import base64
 from copy import deepcopy
 from datetime import datetime, timezone
 import gzip
@@ -416,6 +417,27 @@ class DailyTrendTests(unittest.TestCase):
         self.assertEqual(store.source_reads, 0)
         self.assertEqual(store.values[daily.PREFIX + 'lease.json']['expires'], 0)
         self.assertEqual(store.values[daily.PREFIX + 'status.json']['state'], 'FAILED')
+
+    @patch.object(daily, 'latest_completed_session', return_value=AS_OF)
+    def test_oversized_screening_is_rejected_before_publishing(self, _latest):
+        store = FakeStore(('selected',))
+        old = {'as_of': '2026-10-27', 'dataset_id': '1111111111111111'}
+        store.seed(daily.PREFIX + 'manifest.json', old)
+        padding = base64.b64encode(hashlib.shake_256(b'oversized-trend-screen').digest(4_500_000)).decode('ascii')
+        real_classify = daily.classify_frame
+
+        def oversized(*args, **kwargs):
+            detail = real_classify(*args, **kwargs)
+            detail['row']['oversized_fixture'] = padding
+            return detail
+
+        with patch.object(daily, 'classify_frame', side_effect=oversized), \
+                self.assertRaisesRegex(ValueError, 'SCREENING_EXCEEDS_AUTHENTICATED_RESPONSE_BOUND'):
+            daily.run(store, progress=None)
+        self.assertFalse(any(key.endswith('/screening.json') for key in store.writes))
+        self.assertEqual(store.values[daily.PREFIX + 'manifest.json'], old)
+        self.assertEqual(store.values[daily.PREFIX + 'status.json']['state'], 'FAILED')
+        self.assertEqual(store.values[daily.PREFIX + 'lease.json']['expires'], 0)
 
 
 if __name__ == '__main__':

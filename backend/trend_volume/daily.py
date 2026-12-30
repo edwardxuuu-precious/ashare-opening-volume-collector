@@ -314,6 +314,8 @@ def run(store, *, as_of=None, max_seconds=900, workers=8, progress=print, local_
         summary = {'schema': 'stock.trend-volume.daily.screen.v1', 'dataset_id': dataset,
                    'source_dataset_id': source_dataset, 'as_of': requested, 'rule_id': RULE_ID,
                    'parameter_sha256': PARAMETER_SHA256, 'universe_total': total, 'rows': rows}
+        if len(gzip.compress(encoded(summary), mtime=0)) * 4 // 3 + 8192 > 5900000:
+            raise ValueError('SCREENING_EXCEEDS_AUTHENTICATED_RESPONSE_BOUND')
         owned()
         store.put_immutable(PREFIX + dataset + '/screening.json', summary)
         saved_screen, _, _ = store.get(PREFIX + dataset + '/screening.json', max_bytes=6 * 1024 * 1024,

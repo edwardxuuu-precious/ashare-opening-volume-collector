@@ -901,9 +901,12 @@ def run(args, client, *, executor=spawn_worker, minimum_universe=1000):
             opening_complete = current.get('openingComplete')
             target_date = current.get('targetDate', getattr(args, 'target_date', None))
             price_required = bool(target_date and target_date >= PRICE_REQUIRED_FROM)
-            completed = (opening_complete is True if phase == 'opening' else
-                         data_complete is True and (not price_required or price_data_complete is True))
-            if current.get('noOp'):
+            completed = (not timed_out and exit_code == 0 and
+                         (opening_complete is True if phase == 'opening' else
+                          data_complete is True and (not price_required or price_data_complete is True)))
+            if timed_out or exit_code != 0:
+                outcome = 'incomplete_checkpointed' if expected_pause else 'failed'
+            elif current.get('noOp'):
                 outcome = 'no_work'
             elif completed:
                 outcome = 'completed'
@@ -1014,6 +1017,8 @@ def main():
 
 
 def successful_exit(result):
+    if result.get('workerExitCode') not in (None, 0) or result.get('budgetExhausted'):
+        return False
     outcome = result.get('outcome')
     target_date = result.get('targetDate')
     if (target_date and target_date >= PRICE_REQUIRED_FROM and
@@ -1022,8 +1027,7 @@ def successful_exit(result):
     if outcome is not None:
         # A genuine no-op has no incomplete target attached. Never let a
         # stale marker hide an explicitly incomplete opening or close result.
-        if outcome == 'no_work' and (result.get('workerExitCode') not in (None, 0) or
-                                     result.get('budgetExhausted') or result.get('dataComplete') is False or
+        if outcome == 'no_work' and (result.get('dataComplete') is False or
                                      result.get('openingComplete') is False):
             return False
         return outcome in ('validated', 'completed', 'no_work')
