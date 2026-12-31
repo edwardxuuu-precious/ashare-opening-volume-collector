@@ -43,7 +43,8 @@ MODEL_SHARDS = PRIVATE + 'model-shards/'
 RECOVERY = PRIVATE + 'recovery/'
 STATE = PRIVATE + 'state.json'
 ANNOTATIONS = WORKBENCH + 'annotations/'
-CONTROL_PREFIXES = (ANNOTATIONS, MODEL, MODEL_SHARDS, RECOVERY)
+MANUAL_BOARD = 'data/manual-board/'
+CONTROL_PREFIXES = (ANNOTATIONS, MANUAL_BOARD, MODEL, MODEL_SHARDS, RECOVERY)
 PUBLICATION = CHIPS + 'concentration-publication.json'
 SPACE_SCAN_PUBLICATION = CHIPS + 'space-scan-publication.json'
 # src/lib/video-space.ts (f251f47) stores fixed chip/ETF examples here.
@@ -299,6 +300,10 @@ def validate_recovery(key, doc):
 
 
 def validate_control(key, doc):
+    if key.startswith(MANUAL_BOARD):
+        check(key == MANUAL_BOARD + 'board.json' and doc.get('schema') == 'stock.manual-board.v1'
+              and isinstance(doc.get('items'), list), key)
+        return
     if key.startswith(ANNOTATIONS):
         check(doc.get('schema') == 'stock.golden.annotations.v1'
               and key == ANNOTATIONS + str(doc.get('symbol')) + '.json'

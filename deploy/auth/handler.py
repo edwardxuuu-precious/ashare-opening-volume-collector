@@ -339,6 +339,74 @@ def handle_request(event, context, issued_cookies):
             return response(401, {'error': '请先登录'})
         if method == 'GET' and path == '/auth/me':
             return response(200, {'username': user})
+        if path == '/data/manual-board/board.json' and method in ('GET', 'POST'):
+            key = 'data/manual-board/board.json'
+            try:
+                obj = s3.get_object(Bucket=BUCKET, Key=key)
+                raw_doc = obj['Body'].read()
+                if raw_doc[:2] == b'\x1f\x8b':
+                    raw_doc = gzip.decompress(raw_doc)
+                current = json.loads(raw_doc)
+            except ClientError as exc:
+                if exc.response['Error']['Code'] not in ('NoSuchKey', '404'):
+                    raise
+                obj = {}
+                current = {'schema': 'stock.manual-board.v1', 'revision': 0, 'updated_at': '', 'items': []}
+            if method == 'GET':
+                return data_response(current, headers.get('accept-encoding', ''))
+            body = event.get('body', '')
+            if event.get('isBase64Encoded'):
+                body = base64.b64decode(body).decode()
+            if len(body.encode()) > 512000:
+                return response(400, {'error': '手工画线数据超过上限'})
+            try:
+                payload = json.loads(body)
+                if (not isinstance(payload, dict) or payload.get('schema') != 'stock.manual-board.v1'
+                        or type(payload.get('revision')) is not int or not isinstance(payload.get('items'), list)
+                        or len(payload['items']) > 200):
+                    raise ValueError('BOARD')
+                if payload['revision'] != current.get('revision', 0):
+                    return response(409, {'error': '云端刚有新保存，请刷新后再试'})
+                stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+                seen_codes, prev_map, next_items = set(), {x.get('code'): x for x in current.get('items', []) if isinstance(x, dict)}, []
+                for it in payload['items']:
+                    if (not isinstance(it, dict) or not isinstance(it.get('code'), str) or not re.fullmatch(r'\d{6}', it['code'])
+                            or it['code'] in seen_codes or not isinstance(it.get('name'), str) or not 1 <= len(it['name'].strip()) <= 40
+                            or not isinstance(it.get('note', ''), str) or len(it.get('note', '')) > 300
+                            or not isinstance(it.get('lines'), list) or len(it['lines']) > 24):
+                        raise ValueError('ITEM')
+                    seen_codes.add(it['code'])
+                    clean_lines = []
+                    for ln in it['lines']:
+                        p = ln.get('price') if isinstance(ln, dict) else None
+                        if (not isinstance(ln, dict) or not isinstance(ln.get('id'), str) or not 1 <= len(ln['id']) <= 48
+                                or type(p) not in (int, float) or not (0 < p < 1e8)
+                                or ln.get('style') not in ('major', 'mid', 'accent')
+                                or (ln.get('label') is not None and (not isinstance(ln['label'], str) or len(ln['label']) > 24))):
+                            raise ValueError('LINE')
+                        entry = {'id': ln['id'], 'price': round(float(p), 4), 'style': ln['style']}
+                        if ln.get('label'):
+                            entry['label'] = ln['label'].strip()[:24]
+                        clean_lines.append(entry)
+                    prev_it = prev_map.get(it['code'])
+                    unchanged = (prev_it is not None and prev_it.get('name') == it['name'].strip()
+                                 and prev_it.get('note') == it.get('note', '') and prev_it.get('lines') == clean_lines)
+                    next_items.append({
+                        'code': it['code'], 'name': it['name'].strip(), 'note': it.get('note', ''), 'lines': clean_lines,
+                        'updated_at': prev_it['updated_at'] if unchanged and prev_it.get('updated_at') else stamp,
+                        'updated_by': prev_it['updated_by'] if unchanged and prev_it.get('updated_by') else user,
+                    })
+                updated = {'schema': 'stock.manual-board.v1', 'revision': current.get('revision', 0) + 1, 'updated_at': stamp, 'items': next_items}
+                s3.put_object(Bucket=BUCKET, Key=key, Body=json.dumps(updated, ensure_ascii=False, separators=(',', ':')).encode(),
+                              ContentType='application/json; charset=utf-8', CacheControl='no-store, private', ServerSideEncryption='AES256',
+                              **({'IfMatch': obj['ETag']} if obj.get('ETag') else {'IfNoneMatch': '*'}))
+                return data_response(updated, headers.get('accept-encoding', ''))
+            except (ValueError, KeyError, TypeError):
+                return response(400, {'error': '手工画线内容格式无效'})
+            except ClientError as exc:
+                if exc.response['Error']['Code'] in ('PreconditionFailed', 'ConditionalRequestConflict', '412'):
+                    return response(409, {'error': '云端刚有新保存，请刷新后再试'})
+                raise
         if method == 'GET' and re.fullmatch(r'/data/cycle-bottom/(?:(?:manifest|status)\.json|[a-f0-9]{16}/analysis\.json)', path):
             try:
                 obj = s3.get_object(Bucket=BUCKET, Key=path.lstrip('/'))

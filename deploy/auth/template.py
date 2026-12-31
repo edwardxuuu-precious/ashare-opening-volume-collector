@@ -84,6 +84,7 @@ resources = {
                  'Resource': sub('arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/stock-auth-api:*')},
                 {'Effect': 'Allow', 'Action': ['s3:GetObject'], 'Resource': sub('${DataBucket.Arn}/collector/chips/raw/*')},
                 {'Effect': 'Allow', 'Action': ['s3:PutObject'], 'Resource': sub('${DataBucket.Arn}/data/golden-workbench/annotations/*.json')},
+                {'Effect': 'Allow', 'Action': ['s3:PutObject'], 'Resource': sub('${DataBucket.Arn}/data/manual-board/board.json')},
             ]}}],
     }},
     'Logs': {'Type': 'AWS::Logs::LogGroup', 'Properties': {

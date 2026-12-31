@@ -2,6 +2,7 @@ export const sitePaths = [
   '/',
   '/sectors',
   '/golden/video-space',
+  '/golden/manual',
   '/golden/space-scan',
   '/chips',
   '/chips/calibration',
