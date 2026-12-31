@@ -1547,6 +1547,7 @@ export default function VideoSpacePage() {
         modeLabel="规则回放 · 指数/ETF/全A股 · 非实时"
       >
         <SiteLink href="/">板块总览</SiteLink>
+        <SiteLink href="/golden/space-scan">大格扫描</SiteLink>
         <SiteLink href="/chips">每日筹码</SiteLink>
         <SiteLink href="/golden/daily">每日画线</SiteLink>
       </WorkbenchPageBar>

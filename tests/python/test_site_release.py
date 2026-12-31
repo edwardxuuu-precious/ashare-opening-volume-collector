@@ -92,13 +92,14 @@ class SiteReleaseTests(unittest.TestCase):
         return respond
 
     def test_package_preserves_api_and_contains_every_current_route_and_actual_asset(self):
-        self.assertEqual(len(self.routes), 7)
+        self.assertEqual(len(self.routes), 8)
         self.assertEqual(
             set(self.routes),
             {
                 'index.html',
                 'sectors.html',
                 'golden/video-space.html',
+                'golden/space-scan.html',
                 'chips.html',
                 'chips/calibration.html',
                 'golden/daily.html',

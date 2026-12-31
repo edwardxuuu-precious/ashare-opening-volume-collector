@@ -17,6 +17,7 @@ const pages = {
   '/': () => import('../app/page'),
   '/sectors': () => import('../app/sectors/page'),
   '/golden/video-space': () => import('../app/golden/video-space/page'),
+  '/golden/space-scan': () => import('../app/golden/space-scan/page'),
   '/chips': () => import('../app/chips/page'),
   '/chips/calibration': () => import('../app/chips/calibration/page'),
   '/golden/daily': () => import('../app/golden/daily/page'),

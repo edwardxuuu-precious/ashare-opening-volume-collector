@@ -61,6 +61,7 @@ test('sitePaths exposes streamlined active routes and excludes retired pages', (
     '/',
     '/sectors',
     '/golden/video-space',
+    '/golden/space-scan',
     '/chips',
     '/chips/calibration',
     '/golden/daily',

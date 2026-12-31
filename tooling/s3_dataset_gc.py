@@ -45,6 +45,7 @@ STATE = PRIVATE + 'state.json'
 ANNOTATIONS = WORKBENCH + 'annotations/'
 CONTROL_PREFIXES = (ANNOTATIONS, MODEL, MODEL_SHARDS, RECOVERY)
 PUBLICATION = CHIPS + 'concentration-publication.json'
+SPACE_SCAN_PUBLICATION = CHIPS + 'space-scan-publication.json'
 # src/lib/video-space.ts (f251f47) stores fixed chip/ETF examples here.
 # They have no per-generation projection manifest or batch document.
 VIDEO_SEEDS = ('d570337576bcd4a5', 'e7f5881700000001')
@@ -57,12 +58,13 @@ SELECTABLE = {'trend_volume': TREND, 'triangles': TRIANGLES, 'golden_projection'
 ROOTS = {prefix + name + '.json': prefix for prefix in FAMILIES
          for name in (('manifest',) if prefix == SAMPLE else ('manifest', 'status'))}
 ROOTS.update({STATE: CHIPS, PUBLICATION: CHIPS})
+OPTIONAL_ROOTS = {SPACE_SCAN_PUBLICATION: CHIPS}
 ID = re.compile('[a-f0-9]{16}')
 STOCK = re.compile(r'[0-9]{6}\.json')
 DETAIL_BUNDLE = r'bundle-(?:[0-2][0-9]|3[01])'
 # Only known direct children are eligible. Unknown layouts retain the whole generation.
 LAYOUT = {
-    CHIPS: re.compile(r'(?:[0-9]{6}|screening|golden|raw-lineage|concentration(?:-v2|-two-v1)?)\.json'),
+    CHIPS: re.compile(r'(?:[0-9]{6}|screening|golden|raw-lineage|concentration(?:-v2|-two-v1)?|space-scan-v1)\.json'),
     PROJECTION: re.compile(r'(?:[0-9]{6}|sh000001|sz399006|screening|batch|manifest|' + DETAIL_BUNDLE + r')\.json'),
     TREND: re.compile(r'(?:[0-9]{6}|screening|' + DETAIL_BUNDLE + r')\.json'),
     TRIANGLES: re.compile(r'(?:bundle-[0-9]{3}|screening|manifest)\.json'),
@@ -234,7 +236,7 @@ class Inventory:
         group = self.groups[prefix, gen]
         check(key not in group, f'duplicate inventory item: {key}')
         group[key] = item
-        if key in ROOTS or key in LEASES or key.startswith(CONTROL_PREFIXES):
+        if key in ROOTS or key in OPTIONAL_ROOTS or key in LEASES or key.startswith(CONTROL_PREFIXES):
             self.controls[key] = item
 
     def scan(self, store):
@@ -302,7 +304,7 @@ def validate_control(key, doc):
               and key == ANNOTATIONS + str(doc.get('symbol')) + '.json'
               and all(isinstance(doc.get(k), list) for k in ('drawings', 'reviews')), key)
         return
-    prefix = ROOTS[key]
+    prefix = ROOTS.get(key) or OPTIONAL_ROOTS[key]
     if key == STATE:
         check(doc.get('active_slot') == doc.get('dataset_id') and isinstance(doc.get('rows'), dict), key)
     elif key == PUBLICATION:
@@ -311,6 +313,10 @@ def validate_control(key, doc):
               and isinstance(source, dict) and source.get('dataset_id') == doc.get('dataset_id')
               and source.get('active_slot') == doc.get('dataset_id')
               and doc.get('payload_key') == f"{CHIPS}{doc.get('dataset_id')}/concentration-two-v1.json", key)
+    elif key == SPACE_SCAN_PUBLICATION:
+        check(doc.get('schema') == 'stock.video-space.scan.publication.v1'
+              and ID.fullmatch(str(doc.get('dataset_id')))
+              and doc.get('payload_key') == f"{CHIPS}{doc.get('dataset_id')}/space-scan-v1.json", key)
     elif key.endswith('status.json'):
         allowed = {CHIPS: ('RUNNING', 'PAUSED_BUDGET', 'PAUSED_WORKER_TIMEOUT', 'SOURCE_UNAVAILABLE', 'COMMITTED'),
                    CYCLE: ('partial', 'ready', 'failed'),
@@ -476,7 +482,7 @@ class Plan:
                 continue
             doc = self.store.read(key, item.etag)
             validate_control(key, doc)
-            self.links(ROOTS.get(key, WORKBENCH), doc, key)
+            self.links(ROOTS.get(key) or OPTIONAL_ROOTS.get(key, WORKBENCH), doc, key)
             if key in (TREND + 'manifest.json', TRIANGLES + 'manifest.json'):
                 self.published_screen(ROOTS[key], doc)
                 visited.add((ROOTS[key], doc['dataset_id']))
