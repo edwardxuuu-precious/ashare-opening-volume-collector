@@ -51,8 +51,12 @@ export function ManualSpaceChart({
   drawTool = 'inspect',
   snapToCandle = true,
   pendingPoint = null,
+  selectedLineId = null,
+  onSelectLine,
   onAddLine,
   onUpdateLinePrice,
+  onCycleLineStyle,
+  onRemoveLine,
   onPickTwoPoint,
   onSelectDate,
 }: {
@@ -67,20 +71,27 @@ export function ManualSpaceChart({
   drawTool?: ManualDrawTool;
   snapToCandle?: boolean;
   pendingPoint?: number | null;
+  selectedLineId?: string | null;
+  onSelectLine?: (id: string | null) => void;
   onAddLine?: (price: number, style: ManualLineStyle) => void;
   onUpdateLinePrice?: (id: string, price: number) => void;
+  onCycleLineStyle?: (id: string) => void;
+  onRemoveLine?: (id: string) => void;
   onPickTwoPoint?: (price: number) => void;
   onSelectDate?: (date: string) => void;
 }) {
   const svgRef = useRef<SVGSVGElement>(null);
   const [width, setWidth] = useState(900);
+  const [hoveredLineId, setHoveredLineId] = useState<string | null>(null);
   const [hoverGuide, setHoverGuide] = useState<{
     price: number;
     snapped: string | null;
   } | null>(null);
   const [dragState, setDragState] = useState<{
     id: string;
+    startPrice: number;
     price: number;
+    moved: boolean;
     min: number;
     max: number;
   } | null>(null);
@@ -107,13 +118,13 @@ export function ManualSpaceChart({
     contextDate: asOfDate,
   });
 
-  const height = 448;
+  const height = 428;
   const left = 12;
   const right = Math.max(left + 140, width - 134);
-  const top = 22;
-  const bottom = showVolume ? 276 : 398;
-  const volTop = 302;
-  const volBottom = 390;
+  const top = 20;
+  const bottom = showVolume ? 264 : 380;
+  const volTop = 290;
+  const volBottom = 372;
   const plotBottom = showVolume ? volBottom : bottom;
 
   const displayLines: ManualLine[] = lines.map((line) =>
@@ -175,7 +186,6 @@ export function ManualSpaceChart({
     .filter((pt): pt is string => pt !== null)
     .join(' ');
 
-  // Non-overlapping right-side labels for drawn lines
   const minLabelGap = 17;
   const positioned = displayLines
     .map((line) => ({ line, y: scale.y(line.price) }))
@@ -208,6 +218,10 @@ export function ManualSpaceChart({
 
   const isDrawingActive = !readOnly && drawTool !== 'inspect';
   const span = Math.max(0, right - left);
+  const activeSelectedLine =
+    !readOnly && selectedLineId
+      ? (displayLines.find((l) => l.id === selectedLineId) ?? null)
+      : null;
 
   function svgCoords(event: React.PointerEvent<SVGSVGElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -242,7 +256,12 @@ export function ManualSpaceChart({
     if (dragState) {
       const clampedY = Math.max(top, Math.min(bottom, pt.py));
       const next = resolvePointerPrice(pt.px, clampedY);
-      setDragState((prev) => (prev ? { ...prev, price: next.price } : null));
+      const moved =
+        dragState.moved ||
+        Math.abs(next.price / dragState.startPrice - 1) > 0.0005;
+      setDragState((prev) =>
+        prev ? { ...prev, price: next.price, moved } : null,
+      );
       setHoverGuide({ price: next.price, snapped: next.snapped });
       return;
     }
@@ -295,6 +314,7 @@ export function ManualSpaceChart({
       return;
     }
 
+    onSelectLine?.(null);
     const idx = candleIndexAtPoint({
       x: pt.px,
       y: pt.py,
@@ -312,23 +332,28 @@ export function ManualSpaceChart({
 
   function handlePointerUp() {
     if (!dragState) return;
-    onUpdateLinePrice?.(dragState.id, dragState.price);
+    if (dragState.moved) {
+      onUpdateLinePrice?.(dragState.id, dragState.price);
+    }
     setDragState(null);
     setHoverGuide(null);
   }
 
   function startLineDrag(
-    event: React.PointerEvent<SVGLineElement>,
+    event: React.PointerEvent<SVGElement>,
     line: ManualLine,
   ) {
     if (readOnly) return;
     if (event.button !== 0 && event.pointerType === 'mouse') return;
     event.stopPropagation();
     event.preventDefault();
+    onSelectLine?.(line.id);
     svgRef.current?.setPointerCapture?.(event.pointerId);
     setDragState({
       id: line.id,
+      startPrice: line.price,
       price: line.price,
+      moved: false,
       min: scale!.min,
       max: scale!.max,
     });
@@ -346,16 +371,42 @@ export function ManualSpaceChart({
           volumeUnit="shares"
           turnoverPercent={inspectedTurnover}
         />
-        {onSelectDate && inspectedBar.date !== asOfDate && (
-          <button
-            type="button"
-            className="vs-jump-date"
-            onClick={() => onSelectDate(inspectedBar.date)}
-          >
-            回放至 {inspectedBar.date}
-          </button>
-        )}
+        <div className="ms-readout-actions">
+          {activeSelectedLine && (
+            <div className="ms-selected-line-bar" aria-label="选中线条快捷操作">
+              <span>
+                已选中 <b>{fmtPrice(activeSelectedLine.price)}</b>
+              </span>
+              <button
+                type="button"
+                onClick={() => onCycleLineStyle?.(activeSelectedLine.id)}
+              >
+                切线型
+              </button>
+              <button
+                type="button"
+                className="ms-selected-del"
+                onClick={() => {
+                  onRemoveLine?.(activeSelectedLine.id);
+                  onSelectLine?.(null);
+                }}
+              >
+                删除此线
+              </button>
+            </div>
+          )}
+          {onSelectDate && inspectedBar.date !== asOfDate && (
+            <button
+              type="button"
+              className="vs-jump-date"
+              onClick={() => onSelectDate(inspectedBar.date)}
+            >
+              回放至 {inspectedBar.date}
+            </button>
+          )}
+        </div>
       </div>
+
       <svg
         ref={svgRef}
         className="candle-inspection"
@@ -374,6 +425,7 @@ export function ManualSpaceChart({
         onPointerLeave={(e) => {
           if (!dragState) {
             setHoverGuide(null);
+            setHoveredLineId(null);
             if (e.pointerType !== 'touch') inspection.clear();
           }
         }}
@@ -505,18 +557,26 @@ export function ManualSpaceChart({
               x2={right}
               y1={scale.y(pendingPoint)}
               y2={scale.y(pendingPoint)}
-              stroke="#0ea5e9"
-              strokeWidth="1.4"
+              stroke="#0284c7"
+              strokeWidth="1.6"
               strokeDasharray="6 4"
             />
-            <text
-              x={right + 8}
-              y={scale.y(pendingPoint) + 4}
-              fontSize="11"
-              fontWeight="600"
+            <rect
+              x={left + 4}
+              y={scale.y(pendingPoint) - 10}
+              width="98"
+              height="20"
+              rx="10"
               fill="#0284c7"
+            />
+            <text
+              x={left + 12}
+              y={scale.y(pendingPoint) + 3.5}
+              fontSize="10"
+              fontWeight="600"
+              fill="#ffffff"
             >
-              起点 {fmtPrice(pendingPoint)}
+              {`① 起点 ${fmtPrice(pendingPoint)}`}
             </text>
           </g>
         )}
@@ -527,6 +587,9 @@ export function ManualSpaceChart({
           const isMid = line.style === 'mid';
           const isAccent = line.style === 'accent';
           const isDragged = dragState?.id === line.id;
+          const isSelected = !readOnly && selectedLineId === line.id;
+          const isHovered = !readOnly && hoveredLineId === line.id;
+          const isActive = isDragged || isSelected || isHovered;
           const stroke = isAccent ? '#1d4ed8' : '#475569';
           const textFill = isMid
             ? '#c2410c'
@@ -545,6 +608,17 @@ export function ManualSpaceChart({
               data-line-style={line.style}
               data-price={line.price}
             >
+              {isActive && !isMid && (
+                <line
+                  x1={left}
+                  x2={right}
+                  y1={y}
+                  y2={y}
+                  stroke={isAccent ? '#93c5fd' : '#cbd5e1'}
+                  strokeWidth="6"
+                  opacity="0.45"
+                />
+              )}
               {isMid ? (
                 <g data-half-dots="6">
                   {HALF_GRID_DOT_FRACTIONS.map((f, idx) => (
@@ -552,7 +626,7 @@ export function ManualSpaceChart({
                       key={idx}
                       cx={left + span * f}
                       cy={y}
-                      r={isDragged ? '4.6' : '3.8'}
+                      r={isActive ? '4.8' : '3.8'}
                       fill="#ea580c"
                       stroke="#ffffff"
                       strokeWidth="1.35"
@@ -566,7 +640,7 @@ export function ManualSpaceChart({
                   y1={y}
                   y2={y}
                   stroke={stroke}
-                  strokeWidth={isDragged ? 2.4 : isAccent ? 1.85 : 1.35}
+                  strokeWidth={isActive ? 2.2 : isAccent ? 1.85 : 1.35}
                 />
               )}
               {!readOnly && (
@@ -576,10 +650,40 @@ export function ManualSpaceChart({
                   y1={y}
                   y2={y}
                   stroke="transparent"
-                  strokeWidth="14"
+                  strokeWidth="16"
                   style={{ cursor: 'ns-resize' }}
+                  onPointerEnter={() => setHoveredLineId(line.id)}
+                  onPointerLeave={() =>
+                    setHoveredLineId((cur) => (cur === line.id ? null : cur))
+                  }
                   onPointerDown={(e) => startLineDrag(e, line)}
                 />
+              )}
+              {!readOnly && isActive && (
+                <g
+                  data-drag-handle={line.id}
+                  style={{ cursor: 'ns-resize' }}
+                  onPointerDown={(e) => startLineDrag(e, line)}
+                >
+                  <rect
+                    x={left + 4}
+                    y={y - 9}
+                    width="54"
+                    height="18"
+                    rx="9"
+                    fill="#0f172a"
+                    opacity="0.86"
+                  />
+                  <text
+                    x={left + 12}
+                    y={y + 3.5}
+                    fontSize="9.5"
+                    fontWeight="600"
+                    fill="#ffffff"
+                  >
+                    ↕ 拖调
+                  </text>
+                </g>
               )}
               <line
                 x1={right}
@@ -592,7 +696,7 @@ export function ManualSpaceChart({
                 x={right + 9}
                 y={ly + 4}
                 fontSize="11"
-                fontWeight={isAccent || isDragged ? '600' : '500'}
+                fontWeight={isAccent || isActive ? '600' : '500'}
                 fill={textFill}
               >
                 {`${labelPrefix}${fmtPrice(line.price)}`}
@@ -609,9 +713,9 @@ export function ManualSpaceChart({
                   key={idx}
                   cx={left + span * f}
                   cy={scale.y(hoverGuide.price)}
-                  r="3.6"
+                  r="3.8"
                   fill="#ea580c"
-                  opacity="0.55"
+                  opacity="0.58"
                 />
               ))
             ) : (
@@ -621,19 +725,19 @@ export function ManualSpaceChart({
                 y1={scale.y(hoverGuide.price)}
                 y2={scale.y(hoverGuide.price)}
                 stroke={drawTool === 'accent' ? '#1d4ed8' : '#0284c7'}
-                strokeWidth="1.2"
+                strokeWidth="1.3"
                 strokeDasharray="4 4"
-                opacity="0.85"
+                opacity="0.88"
               />
             )}
             <rect
               x={right + 6}
               y={scale.y(hoverGuide.price) - 10}
-              width="118"
+              width="120"
               height="19"
               rx="4"
               fill="#0f172a"
-              opacity="0.88"
+              opacity="0.9"
             />
             <text
               x={right + 12}
@@ -649,8 +753,8 @@ export function ManualSpaceChart({
 
         <text x={left} y={height - 8} fontSize="10" fill="#64748b">
           {readOnly
-            ? `手工画线 · 实线 = 关键位 · 橙色 6 点 = 50% 中轴 · LOG 对数轴（${bars.length} 根日线）`
-            : `手工画线模式 · 上下拖拽任意已画线微调价位 · LOG 对数轴（${bars.length} 根日线）`}
+            ? `手工画线演示 · 实线 = 关键位 · 橙色 6 点 = 50% 中轴 · LOG 对数轴（${bars.length} 根日线）`
+            : `实线 = 关键位 · 橙色 6 点 = 50% 中轴 · 悬停线条出现「↕ 拖调」可直接改价 · LOG（${bars.length} 根）`}
         </text>
       </svg>
       <div className="vs-chart-slider-row">

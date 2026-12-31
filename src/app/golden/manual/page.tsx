@@ -1,7 +1,11 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { HelpCircle, RefreshCw, Undo2 } from 'lucide-react';
+import {
+  ManualOnboardingModal,
+  hasDismissedManualOnboarding,
+} from '@/components/manual-onboarding';
 import {
   ManualSpaceChart,
   type ManualDrawTool,
@@ -38,23 +42,13 @@ import './manual.css';
 
 export const dynamic = 'force-static';
 
+type PrimaryMode = 'two-point' | 'single' | 'inspect';
+
 const STYLE_LABELS: Record<ManualLineStyle, string> = {
-  major: '实线',
+  major: '大格实线',
   accent: '蓝重点线',
   mid: '50%橙点',
 };
-
-const TOOL_ITEMS: readonly {
-  readonly id: ManualDrawTool;
-  readonly label: string;
-  readonly tip: string;
-}[] = [
-  { id: 'inspect', label: '指针 / 拖线', tip: '悬停看 K 线，上下拖动任意已画线调价' },
-  { id: 'major', label: '+ 画实线', tip: '点击图表任意价位画一条大格实线' },
-  { id: 'accent', label: '+ 画蓝重点线', tip: '点击图表任意价位画一条蓝色重点线' },
-  { id: 'mid', label: '+ 画50%橙点', tip: '点击图表任意价位画一条 6 点橙色 50% 线' },
-  { id: 'two-point', label: '两点定大格', tip: '依次点击高点与低点，自动生成上沿 + 50%橙点 + 下沿' },
-];
 
 const EMPTY_BOARD: ManualBoardDocument = {
   schema: MANUAL_BOARD_SCHEMA,
@@ -82,10 +76,16 @@ export default function ManualSpacePage() {
   const [expanded, setExpanded] = useState(false);
   const [showVolume, setShowVolume] = useState(false);
   const [presentationMode, setPresentationMode] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
 
-  const [drawTool, setDrawTool] = useState<ManualDrawTool>('major');
+  const [primaryMode, setPrimaryMode] = useState<PrimaryMode>('inspect');
+  const [singleStyle, setSingleStyle] = useState<ManualLineStyle>('major');
   const [snapToCandle, setSnapToCandle] = useState(true);
   const [pendingPoint, setPendingPoint] = useState<number | null>(null);
+  const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
+  const [undoStacks, setUndoStacks] = useState<
+    Record<string, readonly (readonly ManualLine[])[]>
+  >({});
 
   const [manualPriceInput, setManualPriceInput] = useState('');
   const [manualStyleInput, setManualStyleInput] =
@@ -102,8 +102,16 @@ export default function ManualSpacePage() {
 
   const [reloadTick, setReloadTick] = useState(0);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Load cloud board + A-share catalog on mount/refresh
+  // Show illustrated onboarding automatically on first visit
+  useEffect(() => {
+    if (!hasDismissedManualOnboarding()) {
+      const id = setTimeout(() => setOnboardingOpen(true), 220);
+      return () => clearTimeout(id);
+    }
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
     void Promise.all([
@@ -117,6 +125,8 @@ export default function ManualSpacePage() {
         setBoardStatus('ready');
         setBoardError('');
         setDirty(false);
+        const first = loadedBoard.items[0];
+        if (first && first.lines.length === 0) setPrimaryMode('two-point');
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
@@ -140,6 +150,13 @@ export default function ManualSpacePage() {
     () => board.items.find((i) => i.code === activeCode) ?? null,
     [board.items, activeCode],
   );
+
+  const drawTool: ManualDrawTool =
+    primaryMode === 'two-point'
+      ? 'two-point'
+      : primaryMode === 'single'
+        ? singleStyle
+        : 'inspect';
 
   const historyKey =
     catalog && activeEntry ? `${catalog.datasetId}:${activeEntry.code}` : '';
@@ -191,21 +208,137 @@ export default function ManualSpacePage() {
       ? replayDates[replayIndex + 1].date
       : null;
 
+  const currentUndoStack = activeEntry ? (undoStacks[activeEntry.code] ?? []) : [];
+
+  function mutateBoard(
+    updater: (prev: ManualBoardDocument) => ManualBoardDocument,
+  ) {
+    setBoard((prev) => updater(prev));
+    setDirty(true);
+    setSaveMessage('');
+  }
+
+  function updateActiveLines(
+    updater: (lines: readonly ManualLine[]) => ManualLine[],
+    toast?: string,
+  ) {
+    if (!activeEntry) return;
+    const targetCode = activeEntry.code;
+    const previousLines = activeEntry.lines;
+    setUndoStacks((prev) => {
+      const stack = prev[targetCode] ?? [];
+      return {
+        ...prev,
+        [targetCode]: [...stack.slice(-19), previousLines],
+      };
+    });
+    mutateBoard((prev) => ({
+      ...prev,
+      items: prev.items.map((item) =>
+        item.code === targetCode ? { ...item, lines: updater(item.lines) } : item,
+      ),
+    }));
+    if (toast) setSaveMessage(toast);
+  }
+
+  function handleUndo() {
+    if (!activeEntry) return;
+    const targetCode = activeEntry.code;
+    const stack = undoStacks[targetCode] ?? [];
+    if (!stack.length) return;
+    const restored = stack[stack.length - 1];
+    setUndoStacks((prev) => ({
+      ...prev,
+      [targetCode]: stack.slice(0, -1),
+    }));
+    setSelectedLineId(null);
+    mutateBoard((prev) => ({
+      ...prev,
+      items: prev.items.map((item) =>
+        item.code === targetCode ? { ...item, lines: restored } : item,
+      ),
+    }));
+    setSaveMessage('已撤销上一步画线');
+  }
+
+  // Global keyboard shortcuts: ←/→ replay, Esc exit brush, Cmd/Ctrl+Z undo, Delete selected line
   useEffect(() => {
-    if (typeof window === 'undefined' || (!prevReplayDate && !nextReplayDate))
-      return;
+    if (typeof window === 'undefined' || onboardingOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
-        return;
       const target = event.target as HTMLElement | null;
-      if (
+      const inField =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      )
+          target.isContentEditable);
+
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z' && !event.shiftKey) {
+        const stack = activeEntry ? (undoStacks[activeEntry.code] ?? []) : [];
+        if (!inField && !presentationMode && stack.length > 0 && activeEntry) {
+          event.preventDefault();
+          const targetCode = activeEntry.code;
+          const restored = stack[stack.length - 1];
+          setUndoStacks((prev) => ({
+            ...prev,
+            [targetCode]: (prev[targetCode] ?? []).slice(0, -1),
+          }));
+          setSelectedLineId(null);
+          setBoard((prev) => ({
+            ...prev,
+            items: prev.items.map((item) =>
+              item.code === targetCode ? { ...item, lines: restored } : item,
+            ),
+          }));
+          setDirty(true);
+          setSaveMessage('已撤销上一步画线');
+        }
         return;
+      }
+
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+        return;
+
+      if (event.key === 'Escape') {
+        if (pendingPoint !== null) {
+          setPendingPoint(null);
+        } else if (primaryMode !== 'inspect') {
+          setPrimaryMode('inspect');
+        } else if (selectedLineId !== null) {
+          setSelectedLineId(null);
+        }
+        return;
+      }
+
+      if (inField) return;
+
+      if (
+        (event.key === 'Delete' || event.key === 'Backspace') &&
+        !presentationMode &&
+        selectedLineId &&
+        activeEntry
+      ) {
+        event.preventDefault();
+        const targetCode = activeEntry.code;
+        const previousLines = activeEntry.lines;
+        setUndoStacks((prev) => ({
+          ...prev,
+          [targetCode]: [...(prev[targetCode] ?? []).slice(-19), previousLines],
+        }));
+        setBoard((prev) => ({
+          ...prev,
+          items: prev.items.map((item) =>
+            item.code === targetCode
+              ? { ...item, lines: item.lines.filter((l) => l.id !== selectedLineId) }
+              : item,
+          ),
+        }));
+        setSelectedLineId(null);
+        setDirty(true);
+        setSaveMessage('已删除选中线条');
+        return;
+      }
+
       if (event.key === 'ArrowLeft' && prevReplayDate) {
         event.preventDefault();
         setSelectedDate(prevReplayDate);
@@ -216,42 +349,30 @@ export default function ManualSpacePage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [prevReplayDate, nextReplayDate]);
+  }, [
+    onboardingOpen,
+    presentationMode,
+    pendingPoint,
+    primaryMode,
+    selectedLineId,
+    activeEntry,
+    undoStacks,
+    prevReplayDate,
+    nextReplayDate,
+  ]);
 
   const searchMatches: ManualCatalogItem[] = useMemo(() => {
     const q = addQuery.trim().toLowerCase();
     if (!q || !catalog) return [];
     const hits: ManualCatalogItem[] = [];
     for (const item of catalog.items) {
-      if (
-        item.code.includes(q) ||
-        item.name.toLowerCase().includes(q)
-      ) {
+      if (item.code.includes(q) || item.name.toLowerCase().includes(q)) {
         hits.push(item);
         if (hits.length >= 8) break;
       }
     }
     return hits;
   }, [addQuery, catalog]);
-
-  function mutateBoard(updater: (prev: ManualBoardDocument) => ManualBoardDocument) {
-    setBoard((prev) => updater(prev));
-    setDirty(true);
-    setSaveMessage('');
-  }
-
-  function updateActiveEntry(
-    updater: (entry: ManualStockEntry) => ManualStockEntry,
-  ) {
-    if (!activeEntry) return;
-    const targetCode = activeEntry.code;
-    mutateBoard((prev) => ({
-      ...prev,
-      items: prev.items.map((item) =>
-        item.code === targetCode ? updater(item) : item,
-      ),
-    }));
-  }
 
   function handleSaveCloud(docToSave = board) {
     if (saving) return;
@@ -262,7 +383,7 @@ export default function ManualSpacePage() {
         setBoard(savedDoc);
         setDirty(false);
         setSaving(false);
-        setSaveMessage(`已保存云端（版本 #${savedDoc.revision}）`);
+        setSaveMessage(`已同步云端（#${savedDoc.revision}）`);
       })
       .catch((err: unknown) => {
         setSaving(false);
@@ -272,7 +393,6 @@ export default function ManualSpacePage() {
       });
   }
 
-  // Gentle 1.5s debounced autosave whenever user edits lines/stocks/notes
   useEffect(() => {
     if (!dirty || saving || boardStatus !== 'ready') return;
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
@@ -294,13 +414,19 @@ export default function ManualSpacePage() {
     };
   }, [dirty, saving, boardStatus, board]);
 
+  function selectStock(entry: ManualStockEntry) {
+    setSelectedCode(entry.code);
+    setSelectedDate('');
+    setPendingPoint(null);
+    setSelectedLineId(null);
+    setPrimaryMode(entry.lines.length === 0 ? 'two-point' : 'inspect');
+  }
+
   function addStock(item: ManualCatalogItem) {
     setAddError('');
     const existing = board.items.find((x) => x.code === item.code);
     if (existing) {
-      setSelectedCode(existing.code);
-      setSelectedDate('');
-      setPendingPoint(null);
+      selectStock(existing);
       setAddQuery('');
       return;
     }
@@ -323,6 +449,9 @@ export default function ManualSpacePage() {
     setSelectedCode(item.code);
     setSelectedDate('');
     setPendingPoint(null);
+    setSelectedLineId(null);
+    // Smart UX: brand-new stock with 0 lines starts directly in 2-point big-grid brush!
+    setPrimaryMode('two-point');
     setAddQuery('');
   }
 
@@ -353,6 +482,7 @@ export default function ManualSpacePage() {
       setSelectedCode('');
       setSelectedDate('');
       setPendingPoint(null);
+      setSelectedLineId(null);
     }
   }
 
@@ -383,10 +513,8 @@ export default function ManualSpacePage() {
       style,
       ...(label?.trim() ? { label: label.trim().slice(0, 24) } : {}),
     };
-    updateActiveEntry((entry) => ({
-      ...entry,
-      lines: sortManualLinesDesc([...entry.lines, line]),
-    }));
+    updateActiveLines((prev) => sortManualLinesDesc([...prev, line]));
+    setSelectedLineId(line.id);
   }
 
   function handlePickTwoPoint(price: number) {
@@ -401,46 +529,48 @@ export default function ManualSpacePage() {
     const generated = buildLinesFromTwoPoints(pendingPoint, price);
     setPendingPoint(null);
     if (!generated.length) return;
-    updateActiveEntry((entry) => ({
-      ...entry,
-      lines: sortManualLinesDesc(generated),
-    }));
-    setDrawTool('inspect');
+    updateActiveLines(
+      () => sortManualLinesDesc(generated),
+      '大格已画好！上下拖线可微调，点「↑盖1层 / ↓延1层」可继续扩格',
+    );
+    setPrimaryMode('inspect');
+    setSelectedLineId(null);
   }
 
   function handleUpdateLinePrice(id: string, nextPrice: number) {
     if (!(nextPrice > 0)) return;
-    updateActiveEntry((entry) => ({
-      ...entry,
-      lines: sortManualLinesDesc(
-        entry.lines.map((l) =>
+    updateActiveLines((prev) =>
+      sortManualLinesDesc(
+        prev.map((l) =>
           l.id === id ? { ...l, price: roundPrice(nextPrice) } : l,
         ),
       ),
-    }));
+    );
   }
 
   function handleCycleLineStyle(id: string) {
     const order: ManualLineStyle[] = ['major', 'accent', 'mid'];
-    updateActiveEntry((entry) => ({
-      ...entry,
-      lines: entry.lines.map((l) => {
+    updateActiveLines((prev) =>
+      prev.map((l) => {
         if (l.id !== id) return l;
         const nextStyle = order[(order.indexOf(l.style) + 1) % order.length];
         return {
           ...l,
           style: nextStyle,
-          label: nextStyle === 'mid' ? '50%' : l.label === '50%' ? undefined : l.label,
+          label:
+            nextStyle === 'mid'
+              ? '50%'
+              : l.label === '50%'
+                ? undefined
+                : l.label,
         };
       }),
-    }));
+    );
   }
 
   function handleRemoveLine(id: string) {
-    updateActiveEntry((entry) => ({
-      ...entry,
-      lines: entry.lines.filter((l) => l.id !== id),
-    }));
+    updateActiveLines((prev) => prev.filter((l) => l.id !== id));
+    if (selectedLineId === id) setSelectedLineId(null);
   }
 
   function submitManualLineForm(event: { preventDefault(): void }) {
@@ -479,10 +609,18 @@ export default function ManualSpacePage() {
         dateLabel="行情日"
         modeLabel={
           presentationMode
-            ? '纯净演示视图 · 仅显示手工画线'
-            : `云端同步池 ${board.items.length} 只 · 独立手工画线（零自动算法）`
+            ? '纯净演示视图 · 仅展示手工画线'
+            : `云端池 ${board.items.length} 只 · 独立手工画线（零自动算法）`
         }
       >
+        <button
+          type="button"
+          className="ms-help-pill"
+          onClick={() => setOnboardingOpen(true)}
+        >
+          <HelpCircle size={13} />
+          <span>使用说明</span>
+        </button>
         <button
           type="button"
           className={`ms-mode-pill${presentationMode ? ' ms-mode-pill-active' : ''}`}
@@ -490,6 +628,7 @@ export default function ManualSpacePage() {
           onClick={() => {
             setPresentationMode((v) => !v);
             setPendingPoint(null);
+            setSelectedLineId(null);
           }}
         >
           {presentationMode ? '退出纯净演示' : '纯净演示视图'}
@@ -512,16 +651,30 @@ export default function ManualSpacePage() {
         <SiteLink href="/golden/space-scan">大格扫描</SiteLink>
       </WorkbenchPageBar>
 
+      <ManualOnboardingModal
+        open={onboardingOpen}
+        onClose={() => setOnboardingOpen(false)}
+        onTryDrawTwoPoint={() => {
+          if (!activeEntry) {
+            searchInputRef.current?.focus();
+            return;
+          }
+          setPresentationMode(false);
+          setPrimaryMode(activeEntry.lines.length === 0 ? 'two-point' : 'inspect');
+        }}
+      />
+
       <div className="vs-layout ms-layout">
         <aside className="vs-sidebar ms-sidebar" aria-label="自选画线股票池">
           {!presentationMode && (
             <div className="vs-sidebar-group">
-              <h2>添加股票到画线池</h2>
+              <h2>① 添加股票到画线池</h2>
               <form className="vs-search-form" onSubmit={submitAddStock}>
                 <input
+                  ref={searchInputRef}
                   type="search"
                   aria-label="搜索并添加 A 股"
-                  placeholder="代码或简称，如 300502"
+                  placeholder="代码或简称，如 002199"
                   value={addQuery}
                   onChange={(e) => {
                     setAddQuery(e.target.value);
@@ -541,10 +694,7 @@ export default function ManualSpacePage() {
                 <ul className="vs-search-hits" aria-label="匹配股票">
                   {searchMatches.map((item) => (
                     <li key={item.code}>
-                      <button
-                        type="button"
-                        onClick={() => addStock(item)}
-                      >
+                      <button type="button" onClick={() => addStock(item)}>
                         <strong>{item.name}</strong>
                         <span>+ {item.code}</span>
                       </button>
@@ -556,14 +706,12 @@ export default function ManualSpacePage() {
           )}
 
           <div className="vs-sidebar-group">
-            <h2>已添加股票（{board.items.length}）</h2>
-            {boardStatus === 'loading' && (
-              <p>正在读取云端自选画线列表…</p>
-            )}
+            <h2>自选画线池（{board.items.length}）</h2>
+            {boardStatus === 'loading' && <p>正在读取云端自选画线列表…</p>}
             {boardStatus === 'ready' && board.items.length === 0 && (
               <p>
-                暂无股票。在上方输入代码或简称（如 <code>300502</code>、
-                <code>002199</code>）即可添加并开始自己画线。
+                暂无股票。在上方输入代码或简称（如 <code>002199</code>、
+                <code>300502</code>）即可加入并画线。
               </p>
             )}
             <nav aria-label="手工画线标的列表" className="ms-stock-nav">
@@ -576,19 +724,13 @@ export default function ManualSpacePage() {
                     type="button"
                     className="ms-stock-select"
                     aria-pressed={item.code === activeCode}
-                    onClick={() => {
-                      setSelectedCode(item.code);
-                      setSelectedDate('');
-                      setPendingPoint(null);
-                    }}
+                    onClick={() => selectStock(item)}
                   >
                     <span className="ms-stock-main">
                       <strong>{item.name}</strong>
                       <small>{item.code}</small>
                     </span>
-                    <span className="ms-line-badge">
-                      {item.lines.length}线
-                    </span>
+                    <span className="ms-line-badge">{item.lines.length}线</span>
                   </button>
                   {!presentationMode && (
                     <span className="ms-item-ops">
@@ -617,9 +759,21 @@ export default function ManualSpacePage() {
             </nav>
           </div>
           {!presentationMode && (
-            <p className="ms-sidebar-note">
-              本页完全独立于自动选尺算法，仅保存你亲手画出的静态价格线；点右上角「纯净演示视图」可隐藏全部编辑按钮用于展示或录屏。
-            </p>
+            <div className="ms-sidebar-tips">
+              <strong>快捷操作</strong>
+              <ul>
+                <li>
+                  <b>两点定大格</b>：点高点 + 点低点自动出格
+                </li>
+                <li>
+                  <b>调价 / 删线</b>：直接上下拖线，点线选中可改色或按 Del 删除
+                </li>
+                <li>
+                  <b>快捷键</b>：<code>← / →</code> 翻日 · <code>⌘Z</code> 撤销 ·{' '}
+                  <code>Esc</code> 退画笔
+                </li>
+              </ul>
+            </div>
           )}
         </aside>
 
@@ -638,19 +792,47 @@ export default function ManualSpacePage() {
           )}
 
           {boardStatus === 'ready' && !activeEntry && (
-            <WorkbenchState
-              state={{
-                kind: 'empty',
-                title: '先在左侧添加一只股票开始手工画线',
-                message:
-                  '支持全部沪深京 A 股不复权日线：可直接点图画实线/重点蓝线/50%橙点，拖线调价，或用「两点定大格」快速生成后自由微调；所有画线自动云端同步。',
-              }}
-            />
+            <div className="ms-empty-hero">
+              <h3>3 步上手独立手工画线</h3>
+              <p>
+                本工作台完全独立于自动选尺算法，仅保存你亲手画出的静态价位线并自动云端同步。
+              </p>
+              <div className="ms-empty-steps">
+                <div>
+                  <b>1. 左侧添加股票</b>
+                  <span>输入任意 A 股代码或简称加入池子</span>
+                </div>
+                <div>
+                  <b>2. 两点画出大格</b>
+                  <span>图上点高点 + 低点出 3 线 6 橙点，随时拖线微调</span>
+                </div>
+                <div>
+                  <b>3. 纯净演示分享</b>
+                  <span>一键隐藏工具栏，支持 ← / → 逐日复盘检验</span>
+                </div>
+              </div>
+              <div className="ms-empty-actions">
+                <button
+                  type="button"
+                  className="ms-ob-btn-primary"
+                  onClick={() => searchInputRef.current?.focus()}
+                >
+                  去左侧添加第一只股票
+                </button>
+                <button
+                  type="button"
+                  className="ms-ob-btn-ghost"
+                  onClick={() => setOnboardingOpen(true)}
+                >
+                  查看图文使用演示
+                </button>
+              </div>
+            </div>
           )}
 
           {activeEntry && (
             <>
-              <div className="vs-heading">
+              <div className="vs-heading ms-heading">
                 <div className="vs-heading-title">
                   <h2>
                     {activeEntry.name} <small>{activeEntry.code}</small>
@@ -701,73 +883,128 @@ export default function ManualSpacePage() {
 
               {!presentationMode && (
                 <div className="ms-toolbar" aria-label="手工画线工具栏">
-                  <div className="ms-tool-group" aria-label="画笔模式">
-                    {TOOL_ITEMS.map((tool) => (
-                      <button
-                        key={tool.id}
-                        type="button"
-                        className={`ms-tool-btn${drawTool === tool.id ? ' ms-tool-btn-active' : ''}`}
-                        title={tool.tip}
-                        aria-pressed={drawTool === tool.id}
-                        onClick={() => {
-                          setDrawTool(tool.id);
-                          setPendingPoint(null);
-                        }}
-                      >
-                        {tool.label}
-                      </button>
-                    ))}
+                  <div className="ms-segmented" aria-label="画线模式切换">
+                    <button
+                      type="button"
+                      className={
+                        primaryMode === 'two-point' ? 'ms-seg-active' : ''
+                      }
+                      aria-pressed={primaryMode === 'two-point'}
+                      onClick={() => {
+                        setPrimaryMode('two-point');
+                        setPendingPoint(null);
+                        setSelectedLineId(null);
+                      }}
+                    >
+                      两点定大格
+                      <em className="ms-rec-tag">快</em>
+                    </button>
+                    <button
+                      type="button"
+                      className={primaryMode === 'single' ? 'ms-seg-active' : ''}
+                      aria-pressed={primaryMode === 'single'}
+                      onClick={() => {
+                        setPrimaryMode('single');
+                        setPendingPoint(null);
+                      }}
+                    >
+                      单加一条线
+                    </button>
+                    <button
+                      type="button"
+                      className={
+                        primaryMode === 'inspect' ? 'ms-seg-active' : ''
+                      }
+                      aria-pressed={primaryMode === 'inspect'}
+                      onClick={() => {
+                        setPrimaryMode('inspect');
+                        setPendingPoint(null);
+                      }}
+                    >
+                      选线 / 拖线
+                    </button>
                   </div>
+
+                  {primaryMode === 'single' && (
+                    <div className="ms-style-picker" aria-label="单线线型">
+                      {(['major', 'accent', 'mid'] as const).map((style) => (
+                        <button
+                          key={style}
+                          type="button"
+                          className={`ms-style-dot-btn ms-style-${style}${singleStyle === style ? ' ms-style-active' : ''}`}
+                          aria-pressed={singleStyle === style}
+                          onClick={() => setSingleStyle(style)}
+                        >
+                          <i aria-hidden="true" />
+                          {STYLE_LABELS[style]}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="ms-tool-helpers">
-                    <label className="ms-snap-check">
+                    <label
+                      className="ms-snap-check"
+                      title="点击或拖线靠近 K 线影线/实体时自动吸附到精确高低价"
+                    >
                       <input
                         type="checkbox"
                         checked={snapToCandle}
                         onChange={(e) => setSnapToCandle(e.target.checked)}
                       />
-                      磁吸K线高低点
+                      磁吸影线
                     </label>
                     <button
                       type="button"
                       className="ms-helper-btn"
                       disabled={solidLineCount < 2}
-                      title="在每对相邻实线之间自动补上 6 橙点 50% 中轴"
+                      title="按最上方两条实线的等比格距，向上盖一层"
                       onClick={() =>
-                        updateActiveEntry((entry) => ({
-                          ...entry,
-                          lines: insertMidlinesBetweenSolids(entry.lines),
-                        }))
+                        updateActiveLines(
+                          (prev) => extendLogStep(prev, 'up'),
+                          '已向上等比盖 1 层',
+                        )
                       }
                     >
-                      补50%橙点
+                      ↑盖1层
                     </button>
                     <button
                       type="button"
                       className="ms-helper-btn"
                       disabled={solidLineCount < 2}
-                      title="按最下方两条实线的等比高度，向下延展一格"
+                      title="按最下方两条实线的等比格距，向下延展一层"
                       onClick={() =>
-                        updateActiveEntry((entry) => ({
-                          ...entry,
-                          lines: extendLogStep(entry.lines, 'down'),
-                        }))
+                        updateActiveLines(
+                          (prev) => extendLogStep(prev, 'down'),
+                          '已向下等比延 1 层',
+                        )
                       }
                     >
-                      ↓向下延展1格
+                      ↓延1层
                     </button>
                     <button
                       type="button"
                       className="ms-helper-btn"
                       disabled={solidLineCount < 2}
-                      title="按最上方两条实线的等比高度，向上延展一格"
+                      title="在每对相邻实线中间自动补齐 6 橙点 50% 中轴"
                       onClick={() =>
-                        updateActiveEntry((entry) => ({
-                          ...entry,
-                          lines: extendLogStep(entry.lines, 'up'),
-                        }))
+                        updateActiveLines(
+                          (prev) => insertMidlinesBetweenSolids(prev),
+                          '已补齐 50% 橙点中轴',
+                        )
                       }
                     >
-                      ↑向上延展1格
+                      补50%
+                    </button>
+                    <button
+                      type="button"
+                      className="ms-helper-btn ms-undo-btn"
+                      disabled={currentUndoStack.length === 0}
+                      title="撤销上一步画线（快捷键 Cmd/Ctrl + Z）"
+                      onClick={handleUndo}
+                    >
+                      <Undo2 size={12} />
+                      撤销
                     </button>
                     {activeEntry.lines.length > 0 && (
                       <button
@@ -775,29 +1012,76 @@ export default function ManualSpacePage() {
                         className="ms-helper-btn ms-helper-danger"
                         onClick={() => {
                           setPendingPoint(null);
-                          updateActiveEntry((entry) => ({
-                            ...entry,
-                            lines: [],
-                          }));
+                          setSelectedLineId(null);
+                          updateActiveLines(() => [], '已清空本股画线（可点撤销恢复）');
                         }}
                       >
-                        清空画线
+                        清空
                       </button>
                     )}
                   </div>
                 </div>
               )}
 
-              {pendingPoint !== null && !presentationMode && (
-                <div className="ms-two-point-banner">
-                  两点定大格：已选第一点 <strong>{pendingPoint}</strong>
-                  ，请继续点击图上第二个点（如波段低点或高点），即可生成上沿 + 50%橙点 + 下沿。
-                  <button
-                    type="button"
-                    onClick={() => setPendingPoint(null)}
-                  >
-                    取消
-                  </button>
+              {!presentationMode && (
+                <div
+                  className={`ms-coach-strip${pendingPoint !== null ? ' ms-coach-active' : ''}`}
+                  aria-live="polite"
+                >
+                  {primaryMode === 'two-point' ? (
+                    pendingPoint === null ? (
+                      <span>
+                        <b>① 两点定大格</b>：直接在下方 K
+                        线图上点选波段<b>高点</b>（或低点），会自动磁吸 K 线影线
+                      </span>
+                    ) : (
+                      <>
+                        <span>
+                          <b>② 已锁定起点 {pendingPoint}</b> → 请继续点击图上
+                          <b>另一个端点</b>，即可生成上沿实线 + 6 橙点 50% +
+                          下沿蓝线
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPendingPoint(null)}
+                        >
+                          取消重选
+                        </button>
+                      </>
+                    )
+                  ) : primaryMode === 'single' ? (
+                    <>
+                      <span>
+                        <b>单线画笔</b>：点击图上任意价位画一条「
+                        {STYLE_LABELS[singleStyle]}」· 按 <code>Esc</code>{' '}
+                        退出画笔
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPrimaryMode('inspect')}
+                      >
+                        完成画线
+                      </button>
+                    </>
+                  ) : activeEntry.lines.length === 0 ? (
+                    <>
+                      <span>
+                        当前标的还没有手工画线：点右侧按钮或直接用「两点定大格」点两下即可画出标准大格
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPrimaryMode('two-point')}
+                      >
+                        两点画大格 →
+                      </button>
+                    </>
+                  ) : (
+                    <span>
+                      <b>调线模式</b>：悬停图上任意线条可上下<b>拖拽调价</b>
+                      ，点击线条选中可原地改样式或删除 · 键盘{' '}
+                      <code>← / →</code> 逐日翻看
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -871,8 +1155,12 @@ export default function ManualSpacePage() {
                   drawTool={drawTool}
                   snapToCandle={snapToCandle}
                   pendingPoint={pendingPoint}
+                  selectedLineId={selectedLineId}
+                  onSelectLine={setSelectedLineId}
                   onAddLine={(price, style) => handleAddLine(price, style)}
                   onUpdateLinePrice={handleUpdateLinePrice}
+                  onCycleLineStyle={handleCycleLineStyle}
+                  onRemoveLine={handleRemoveLine}
                   onPickTwoPoint={handlePickTwoPoint}
                   onSelectDate={setSelectedDate}
                 />
@@ -886,98 +1174,114 @@ export default function ManualSpacePage() {
                   </div>
                 )
               ) : (
-                <section className="ms-editor-panel" aria-label="画线精确编辑与备注">
-                  <form className="ms-add-line-form" onSubmit={submitManualLineForm}>
-                    <input
-                      type="number"
-                      step="0.0001"
-                      min="0.0001"
-                      aria-label="输入精确价位"
-                      placeholder="输入精确价位，如 11.01"
-                      value={manualPriceInput}
-                      onChange={(e) => setManualPriceInput(e.target.value)}
-                    />
-                    <select
-                      aria-label="选择线型"
-                      value={manualStyleInput}
-                      onChange={(e) =>
-                        setManualStyleInput(e.target.value as ManualLineStyle)
-                      }
+                <details className="vs-advanced-drawer ms-precision-drawer">
+                  <summary>
+                    <span>精确输价加线、线条清单与复盘备注</span>
+                    <span className="vs-drawer-summary-meta">
+                      当前 {activeEntry.lines.length} 条线
+                      {activeEntry.note.trim() ? ' · 已写备注' : ' · 点击展开精确微调'}
+                    </span>
+                  </summary>
+                  <div className="vs-drawer-body ms-editor-panel">
+                    <form
+                      className="ms-add-line-form"
+                      onSubmit={submitManualLineForm}
                     >
-                      <option value="major">大格实线</option>
-                      <option value="accent">蓝色重点线</option>
-                      <option value="mid">50% 橙色6点</option>
-                    </select>
-                    <input
-                      type="text"
-                      maxLength={24}
-                      aria-label="线标签（可选）"
-                      placeholder="标签（可选，如 支撑/箱顶）"
-                      value={manualLabelInput}
-                      onChange={(e) => setManualLabelInput(e.target.value)}
-                    />
-                    <button type="submit">+ 精确加线</button>
-                  </form>
+                      <input
+                        type="number"
+                        step="0.0001"
+                        min="0.0001"
+                        aria-label="输入精确价位"
+                        placeholder="输入精确价位，如 11.01"
+                        value={manualPriceInput}
+                        onChange={(e) => setManualPriceInput(e.target.value)}
+                      />
+                      <select
+                        aria-label="选择线型"
+                        value={manualStyleInput}
+                        onChange={(e) =>
+                          setManualStyleInput(e.target.value as ManualLineStyle)
+                        }
+                      >
+                        <option value="major">大格实线</option>
+                        <option value="accent">蓝色重点线</option>
+                        <option value="mid">50% 橙色6点</option>
+                      </select>
+                      <input
+                        type="text"
+                        maxLength={24}
+                        aria-label="线标签（可选）"
+                        placeholder="标签（可选，如 支撑/箱顶）"
+                        value={manualLabelInput}
+                        onChange={(e) => setManualLabelInput(e.target.value)}
+                      />
+                      <button type="submit">+ 精确加线</button>
+                    </form>
 
-                  {activeEntry.lines.length > 0 && (
-                    <div className="ms-line-chips" aria-label="已画线列表">
-                      {activeEntry.lines.map((line) => (
-                        <div
-                          key={line.id}
-                          className={`ms-line-chip ms-line-chip-${line.style}`}
-                        >
-                          <button
-                            type="button"
-                            className="ms-chip-style"
-                            title="点击切换线型（实线 / 蓝重点线 / 50%橙点）"
-                            onClick={() => handleCycleLineStyle(line.id)}
+                    {activeEntry.lines.length > 0 && (
+                      <div className="ms-line-chips" aria-label="已画线列表">
+                        {activeEntry.lines.map((line) => (
+                          <div
+                            key={line.id}
+                            className={`ms-line-chip ms-line-chip-${line.style}${selectedLineId === line.id ? ' ms-line-chip-selected' : ''}`}
                           >
-                            {STYLE_LABELS[line.style]}
-                          </button>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0.0001"
-                            aria-label={`编辑价位 ${line.price}`}
-                            value={line.price}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              if (Number.isFinite(v) && v > 0)
-                                handleUpdateLinePrice(line.id, v);
-                            }}
-                          />
-                          {line.label && (
-                            <span className="ms-chip-label">{line.label}</span>
-                          )}
-                          <button
-                            type="button"
-                            className="ms-chip-del"
-                            aria-label={`删除 ${line.price} 线`}
-                            onClick={() => handleRemoveLine(line.id)}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                            <button
+                              type="button"
+                              className="ms-chip-style"
+                              title="点击切换线型（大格实线 / 蓝重点线 / 50%橙点）"
+                              onClick={() => handleCycleLineStyle(line.id)}
+                            >
+                              {STYLE_LABELS[line.style]}
+                            </button>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0.0001"
+                              aria-label={`编辑价位 ${line.price}`}
+                              value={line.price}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (Number.isFinite(v) && v > 0)
+                                  handleUpdateLinePrice(line.id, v);
+                              }}
+                            />
+                            {line.label && (
+                              <span className="ms-chip-label">{line.label}</span>
+                            )}
+                            <button
+                              type="button"
+                              className="ms-chip-del"
+                              aria-label={`删除 ${line.price} 线`}
+                              onClick={() => handleRemoveLine(line.id)}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
-                  <label className="ms-note-field">
-                    <span>复盘备注（可选，纯净演示模式下会展示）</span>
-                    <textarea
-                      rows={2}
-                      maxLength={300}
-                      placeholder="记录这只股的画线思路或结构位置…"
-                      value={activeEntry.note}
-                      onChange={(e) =>
-                        updateActiveEntry((entry) => ({
-                          ...entry,
-                          note: e.target.value,
-                        }))
-                      }
-                    />
-                  </label>
-                </section>
+                    <label className="ms-note-field">
+                      <span>复盘备注（纯净演示视图中会展示）</span>
+                      <textarea
+                        rows={2}
+                        maxLength={300}
+                        placeholder="记录这只股的画线思路或结构位置…"
+                        value={activeEntry.note}
+                        onChange={(e) =>
+                          mutateBoard((prev) => ({
+                            ...prev,
+                            items: prev.items.map((item) =>
+                              item.code === activeEntry.code
+                                ? { ...item, note: e.target.value }
+                                : item,
+                            ),
+                          }))
+                        }
+                      />
+                    </label>
+                  </div>
+                </details>
               )}
             </>
           )}

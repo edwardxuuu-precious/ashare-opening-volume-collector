@@ -42,6 +42,7 @@ function component(path) {
 }
 
 const { ManualSpaceChart } = component('components/manual-space-chart');
+const { ManualOnboardingModal } = component('components/manual-onboarding');
 
 const history = [
   {
@@ -120,4 +121,38 @@ test('ManualSpaceChart readOnly presentation mode hides drag handles and shows v
 
   assert.doesNotMatch(html, /ns-resize/);
   assert.equal((html.match(/data-volume-date=/g) ?? []).length, 3);
+});
+
+test('ManualSpaceChart shows on-chart drag handle and inline action bar when a line is selected', () => {
+  const html = renderToStaticMarkup(
+    createElement(ManualSpaceChart, {
+      code: '002199',
+      name: '东晶电子',
+      history,
+      asOfDate: '2026-12-31',
+      lines,
+      expanded: false,
+      showVolume: false,
+      readOnly: false,
+      selectedLineId: 'l1',
+    }),
+  );
+  assert.match(html, /data-drag-handle="l1"/);
+  assert.match(html, /切线型/);
+  assert.match(html, /删除此线/);
+});
+
+test('ManualOnboardingModal renders illustrated 3-step guide when open and nothing when closed', () => {
+  const closed = renderToStaticMarkup(
+    createElement(ManualOnboardingModal, { open: false, onClose() {} }),
+  );
+  assert.equal(closed, '');
+
+  const opened = renderToStaticMarkup(
+    createElement(ManualOnboardingModal, { open: true, onClose() {} }),
+  );
+  assert.match(opened, /第 1 步 · 建池/);
+  assert.match(opened, /第 2 步 · 画线/);
+  assert.match(opened, /第 3 步 · 演示/);
+  assert.match(opened, /ms-ob-svg/);
 });
