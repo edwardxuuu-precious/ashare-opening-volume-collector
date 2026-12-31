@@ -1118,8 +1118,8 @@ function RuleEvidence({ layers }: { layers: LayerResult }) {
             L：{state.current.fine.recoveryCount} 日。
           </p>
           <p>
-            自动细尺：完成收盘低于 L 后次实际日进入；连续两完成收盘不低于 L
-            后次实际日回父尺。精确二分与两日恢复是工程规则；已启用半格仍可在分层观察手动查看。
+            默认主尺始终保持大格父尺（B(k) 与 50% 中轴），不再因收盘跌破 L
+            自动切换半格；如需查看继承半格 S(j)，可在「分层观察」中手动选择。
           </p>
           {state.disagreements.length > 0 && (
             <details>

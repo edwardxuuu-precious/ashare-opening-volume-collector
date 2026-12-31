@@ -40,7 +40,7 @@ function floorTag(k: number, isHalf: boolean): string {
   return '';
 }
 
-const HALF_GRID_DOT_FRACTIONS = [0.1, 0.3, 0.5, 0.7, 0.9] as const;
+const HALF_GRID_DOT_FRACTIONS = [0.08, 0.248, 0.416, 0.584, 0.752, 0.92] as const;
 
 export function VideoSpaceChart({
   stock,
@@ -122,7 +122,7 @@ export function VideoSpaceChart({
   const guides: SpaceLine[] = expanded
     ? expandedRange
     : [...observation.spaceLines];
-  if (!guides.some((g) => g.k === observation.reference.k))
+  if (expanded && !guides.some((g) => g.k === observation.reference.k))
     guides.push(observation.reference);
 
   const overlayLines = overlays.map((overlay) => ({
@@ -795,9 +795,11 @@ export function VideoSpaceChart({
               {isHalfLine ? (
                 span > 0 ? (() => {
                   const dotXs =
-                    span >= 24
+                    span >= 48
                       ? HALF_GRID_DOT_FRACTIONS.map((f) => startX + span * f)
-                      : [startX + span / 2];
+                      : span >= 20
+                        ? [0.2, 0.5, 0.8].map((f) => startX + span * f)
+                        : [startX + span / 2];
                   return (
                     <g data-half-dots={dotXs.length}>
                       {dotXs.map((cx, dotIdx) => (
@@ -806,19 +808,20 @@ export function VideoSpaceChart({
                             <circle
                               cx={cx}
                               cy={y}
-                              r="5.6"
+                              r="7.4"
                               fill="none"
-                              stroke="#d97706"
-                              strokeWidth="1.1"
-                              opacity="0.48"
+                              stroke="#ea580c"
+                              strokeWidth="1.35"
+                              opacity="0.55"
                             />
                           )}
                           <circle
                             cx={cx}
                             cy={y}
-                            r={reference ? '3.2' : '2.6'}
-                            fill="#d97706"
-                            opacity={reference ? '0.96' : '0.88'}
+                            r={reference ? '4.8' : '4.2'}
+                            fill="#ea580c"
+                            stroke="#ffffff"
+                            strokeWidth="1.4"
                           />
                         </g>
                       ))}
@@ -843,16 +846,16 @@ export function VideoSpaceChart({
                     x2={right + 6}
                     y1={y}
                     y2={label.y}
-                    stroke={isHalfLine ? '#e2a94b' : '#a1aebb'}
+                    stroke={isHalfLine ? '#ea580c' : '#a1aebb'}
                   />
                   <text
                     x={right + 9}
                     y={label.y + 4}
                     fontSize="11"
-                    fontWeight={reference ? '600' : '400'}
+                    fontWeight={reference || isHalfLine ? '600' : '400'}
                     fill={
                       isHalfLine
-                        ? '#b45309'
+                        ? '#c2410c'
                         : reference
                           ? '#1d4ed8'
                           : '#475569'
@@ -897,7 +900,7 @@ export function VideoSpaceChart({
             );
           })}
         <text x={left} y={height - 8} fontSize="10" fill="#64748b">
-          实线 = 大格主线 · 琥珀 5 点 = 50% 中轴 · 蓝色/光环 = 当前参考 · LOG 对数轴（{bars.length} 根日线）
+          实线 = 大格主线 · 橙色 6 点 = 50% 中轴 · 蓝色/光环 = 当前参考 · LOG 对数轴（{bars.length} 根日线）
         </text>
       </svg>
       <div className="vs-chart-slider-row">

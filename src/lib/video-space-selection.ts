@@ -9,6 +9,8 @@ import {
 } from './video-space-auto.ts';
 
 export const SELECTION_RULE = 'selection-envelope-v1';
+export const MAX_WAVE_ENVELOPE_RATIO = 1.45;
+export const MAX_ENVELOPE_LOOKBACK_BARS = 120;
 type PricePoint<Field extends 'high' | 'low'> = {
   readonly date: string;
   readonly field: Field;
@@ -161,6 +163,11 @@ function backgroundAt(family: AutoFamily, date: string) {
 function envelops(wave: WaveCandidate, H: number, L: number) {
   return Number(wave.H.price) >= H && Number(wave.L.price) <= L;
 }
+function withinEnvelopeRatio(wave: WaveCandidate) {
+  const high = Number(wave.H.price),
+    low = Number(wave.L.price);
+  return low > 0 && high / low <= MAX_WAVE_ENVELOPE_RATIO;
+}
 function newest(waves: readonly WaveCandidate[]) {
   return waves.reduce<WaveCandidate | null>(
     (best, v) => (!best || v.H.date > best.H.date ? v : best),
@@ -229,7 +236,9 @@ export function observeRulerSelection(bars: readonly VideoBar[], date: string) {
       events,
       kept,
     });
-  for (const bar of bars) {
+  const indexByDate = new Map(bars.map((b, i) => [b.date, i]));
+  for (let dayIndex = 0; dayIndex < bars.length; dayIndex++) {
+    const bar = bars[dayIndex];
     const day = bar.date;
     if (day > date) break;
     const background = backgroundAt(family, day);
@@ -248,16 +257,23 @@ export function observeRulerSelection(bars: readonly VideoBar[], date: string) {
       current = null;
     }
     if (!background) continue;
-    const eligible = common.filter((w) => w.activationDate <= day);
+    const eligible = common.filter(
+      (w) => w.activationDate <= day && withinEnvelopeRatio(w),
+    );
     const previous: SelectedRuler | null = current;
     let ruler: SelectionRuler = previous ? previous.ruler : background.ruler;
     let reason: Extract<SelectionEvent, { kind: 'MAIN' }>['reason'] =
       'BACKGROUND_PLATFORM';
     if (!previous || previous.background.id !== background.context.id) {
       const wave = newest(
-        eligible.filter((w) =>
-          envelops(w, background.context.H, background.context.L),
-        ),
+        eligible.filter((w) => {
+          const hIndex = indexByDate.get(w.H.date);
+          return (
+            hIndex !== undefined &&
+            dayIndex - hIndex <= MAX_ENVELOPE_LOOKBACK_BARS &&
+            envelops(w, background.context.H, background.context.L)
+          );
+        }),
       );
       if (wave) {
         ruler = fromWave(wave);
@@ -283,18 +299,12 @@ export function observeRulerSelection(bars: readonly VideoBar[], date: string) {
     const changed: boolean = !previous || previous.ruler.id !== ruler.id;
     const fine = fineAt(bars, ruler, day);
     const selectedOn: string = !previous || changed ? day : previous.selectedOn;
-    const scaleBefore: FineState['scale'] =
-      !previous || changed ? 'PARENT' : previous.scale;
-    const scaleSince: string =
-      !previous || changed || scaleBefore !== fine.scale
-        ? day
-        : previous.scaleSince;
     current = {
       ruler,
       background: background.context,
       selectedOn,
-      scale: fine.scale,
-      scaleSince,
+      scale: 'PARENT',
+      scaleSince: selectedOn,
       fine,
     };
     if (changed) {
@@ -327,17 +337,6 @@ export function observeRulerSelection(bars: readonly VideoBar[], date: string) {
         toId: background.context.id,
       });
     }
-    if (scaleBefore !== fine.scale && fine.triggerDate)
-      events.push({
-        kind: 'SCALE',
-        date: day,
-        mainId: ruler.id,
-        from: scaleBefore,
-        to: fine.scale,
-        triggerDate: fine.triggerDate,
-        reason:
-          fine.scale === 'HALF' ? 'CLOSE_BELOW_L' : 'TWO_CLOSES_RECOVERED',
-      });
   }
   if (!current)
     return result({
@@ -352,6 +351,7 @@ export function observeRulerSelection(bars: readonly VideoBar[], date: string) {
     for (const w of waveCatalog.candidates) {
       if (
         w.H.date < current.ruler.H.date ||
+        !withinEnvelopeRatio(w) ||
         !envelops(w, current.background.H, current.background.L)
       )
         continue;

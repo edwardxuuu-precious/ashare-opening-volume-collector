@@ -87,7 +87,7 @@ const altObs = observeVideoDay(stock, 'XY_SUPP_H0817', '2026-08-21', {
 });
 assert.equal(altObs.kind, 'ready');
 
-test('VideoSpaceChart defaults to pure K-line view with 5-dot amber 50% midlines and no volume/effective/overlay clutter', () => {
+test('VideoSpaceChart defaults to pure K-line view with 6 bold orange 50% dots and strictly 3 cell boundaries', () => {
   const html = renderToStaticMarkup(
     createElement(VideoSpaceChart, {
       stock,
@@ -97,10 +97,11 @@ test('VideoSpaceChart defaults to pure K-line view with 5-dot amber 50% midlines
     }),
   );
 
-  // Integer boundaries render as solid lines, half boundaries render as 5 amber dots
-  assert.match(html, /data-boundary-kind="integer"/);
-  assert.match(html, /data-boundary-kind="half"/);
-  assert.match(html, /data-half-dots="5"/);
+  // Compact mode always renders strictly 3 cell boundaries: 2 integer solid lines + 1 half 6-dot midline
+  assert.equal((html.match(/data-boundary-kind="integer"/g) ?? []).length, 2);
+  assert.equal((html.match(/data-boundary-kind="half"/g) ?? []).length, 1);
+  assert.match(html, /data-half-dots="6"/);
+  assert.match(html, /fill="#ea580c" stroke="#ffffff"/);
   assert.match(html, /50% /);
 
   // Pure defaults hide volume subchart, effective-K dots, and comparison overlays
@@ -109,6 +110,36 @@ test('VideoSpaceChart defaults to pure K-line view with 5-dot amber 50% midlines
   assert.equal((html.match(/data-comparison-k=/g) ?? []).length, 0);
   assert.doesNotMatch(html, /vs-overlay-legend/);
   assert.doesNotMatch(html, /成交量（股/);
+});
+
+test('VideoSpaceChart keeps strictly 3 boundaries in compact mode even when reference.k is outside the active cell', () => {
+  const fixedRefOutside = observeVideoDay(stock, 'XY_SUPP_PRIMARY', '2026-08-21', {
+    kind: 'FIXED',
+    k: 3,
+  });
+  assert.equal(fixedRefOutside.kind, 'ready');
+  const compactHtml = renderToStaticMarkup(
+    createElement(VideoSpaceChart, {
+      stock,
+      observation: fixedRefOutside,
+      expanded: false,
+      overlays: [],
+    }),
+  );
+  assert.equal((compactHtml.match(/data-boundary-k=/g) ?? []).length, 3);
+  assert.equal((compactHtml.match(/data-boundary-kind="integer"/g) ?? []).length, 2);
+  assert.equal((compactHtml.match(/data-boundary-kind="half"/g) ?? []).length, 1);
+  assert.doesNotMatch(compactHtml, /data-boundary-k="3"/);
+
+  const expandedHtml = renderToStaticMarkup(
+    createElement(VideoSpaceChart, {
+      stock,
+      observation: fixedRefOutside,
+      expanded: true,
+      overlays: [],
+    }),
+  );
+  assert.match(expandedHtml, /data-boundary-k="3"/);
 });
 
 test('VideoSpaceChart restores volume bars, effective-K dots, and comparison overlays when explicitly enabled', () => {
