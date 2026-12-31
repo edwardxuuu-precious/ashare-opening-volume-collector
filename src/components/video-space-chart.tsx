@@ -40,11 +40,15 @@ function floorTag(k: number, isHalf: boolean): string {
   return '';
 }
 
+const HALF_GRID_DOT_FRACTIONS = [0.1, 0.3, 0.5, 0.7, 0.9] as const;
+
 export function VideoSpaceChart({
   stock,
   observation,
   expanded,
   overlays,
+  showVolume = false,
+  showEffectiveDots = false,
   showPercentLines = false,
   showFibLines = false,
   showMaLines = false,
@@ -62,6 +66,8 @@ export function VideoSpaceChart({
     style: 'comparison' | 'parent' | 'root' | 'fixed' | 'retained';
     observation: Extract<VideoObservation, { kind: 'ready' }>;
   }[];
+  showVolume?: boolean;
+  showEffectiveDots?: boolean;
   showPercentLines?: boolean;
   showFibLines?: boolean;
   showMaLines?: boolean;
@@ -142,13 +148,14 @@ export function VideoSpaceChart({
       )
     : null;
 
-  const height = 438,
+  const height = 440,
     left = 12,
     right = Math.max(left + 120, width - 134),
-    top = 25,
-    bottom = 256,
-    volTop = 282,
-    volBottom = 364;
+    top = 22,
+    bottom = showVolume ? 268 : 390,
+    volTop = 294,
+    volBottom = 382;
+  const plotBottom = showVolume ? volBottom : bottom;
 
   const extraPrices: number[] = [];
   if (ma5All) {
@@ -360,7 +367,7 @@ export function VideoSpaceChart({
       left,
       right,
       top,
-      bottom: volBottom,
+      bottom: plotBottom,
       count: bars.length,
     });
     if (idx === null) {
@@ -370,12 +377,18 @@ export function VideoSpaceChart({
     inspection.inspect(bars[idx].date);
     if (focus) inspection.focus();
   }
+  const hasVisibleExtras =
+    overlays.length > 0 ||
+    showVolume ||
+    showEffectiveDots ||
+    showPercentLines ||
+    showFibLines ||
+    showMaLines ||
+    showBoll ||
+    showTrendline ||
+    showLinearCompare;
   return (
     <figure className="vs-chart">
-      <figcaption>
-        截至 {observation.date} · LOG 对数价格轴 · {bars.length} 根实际日线 ·
-        红涨绿跌 · 悬停或拖动滑块查看任意日读数
-      </figcaption>
       <div className="vs-readout-row">
         <CandleReadout
           candle={inspectedBar}
@@ -394,13 +407,6 @@ export function VideoSpaceChart({
           </button>
         )}
       </div>
-      <CandleInspectionControl
-        dates={bars.map((b) => b.date)}
-        date={inspectedBar.date}
-        onDateChange={inspection.select}
-        onBlur={inspection.clear}
-        inputRef={inspection.control}
-      />
       <svg
         ref={ref}
         className="candle-inspection"
@@ -422,14 +428,9 @@ export function VideoSpaceChart({
               x2={right}
               y1={scale.y(p)}
               y2={scale.y(p)}
-              stroke="var(--ui-border)"
+              stroke="#eef2f6"
             />
-            <text
-              x={left}
-              y={scale.y(p) - 5}
-              fontSize="10"
-              fill="var(--ui-muted)"
-            >
+            <text x={left} y={scale.y(p) - 5} fontSize="10" fill="#94a3b8">
               {price(p)}
             </text>
           </g>
@@ -442,19 +443,19 @@ export function VideoSpaceChart({
             scale.y(observation.location.lower.price) -
             scale.y(observation.location.upper.price)
           }
-          fill="var(--ui-selected)"
-          opacity=".65"
+          fill="#eef5ff"
+          opacity=".52"
         />
         {inspectedIndex >= 0 && (
           <line
             x1={x(inspectedIndex)}
             x2={x(inspectedIndex)}
             y1={top}
-            y2={volBottom}
-            stroke="var(--ui-accent)"
+            y2={plotBottom}
+            stroke="#64748b"
             strokeWidth="1"
             strokeDasharray="2 3"
-            opacity="0.45"
+            opacity="0.35"
           />
         )}
         {bollUpperPoints && (
@@ -505,11 +506,11 @@ export function VideoSpaceChart({
         {bars.map((b, i) => {
           const color =
               Number(b.close) >= Number(b.open)
-                ? 'var(--ui-rise)'
-                : 'var(--ui-fall)',
-            body = Math.max(1, Math.min(10, step * 0.65)),
+                ? 'var(--vs-rise, #d63638)'
+                : 'var(--vs-fall, #0d9468)',
+            body = Math.max(1.5, Math.min(11, step * 0.65)),
             volInfo = volSeries[i],
-            hasVolume = volInfo.vol > 0,
+            hasVolume = showVolume && volInfo.vol > 0,
             barHeight = hasVolume
               ? Math.max(1, volBottom - volY(volInfo.vol))
               : 0,
@@ -517,19 +518,18 @@ export function VideoSpaceChart({
             isSurge3 = volInfo.ratio1d !== null && volInfo.ratio1d >= 3,
             isSurge2 = volInfo.ratio1d !== null && volInfo.ratio1d >= 2,
             effStatus =
-              b.date >= observation.startDate
+              showEffectiveDots && b.date >= observation.startDate
                 ? classifyBarEffectiveK(b, observation.ruler)
                 : 'FLOATING',
-            effective = effStatus !== 'FLOATING';
+            effective = showEffectiveDots && effStatus !== 'FLOATING';
           return (
             <g key={b.date} data-candle-date={b.date}>
               <title>
-                {b.date} 开{b.open} 高{b.high} 低{b.low} 收{b.close} 量
-                {formatVolume(volInfo.vol)}
-                {volInfo.ratio1d !== null
-                  ? `（较昨 ${volInfo.ratio1d.toFixed(2)}×）`
-                  : ''}
-                {effective ? ` · ${effStatus}` : ''}
+                {`${b.date} 开${b.open} 高${b.high} 低${b.low} 收${b.close} 量${formatVolume(volInfo.vol)}${
+                  volInfo.ratio1d !== null
+                    ? `（较昨 ${volInfo.ratio1d.toFixed(2)}×）`
+                    : ''
+                }${effective ? ` · ${effStatus}` : ''}`}
               </title>
               <line
                 x1={x(i)}
@@ -537,13 +537,14 @@ export function VideoSpaceChart({
                 y1={scale.y(Number(b.high))}
                 y2={scale.y(Number(b.low))}
                 stroke={color}
+                strokeWidth="1.15"
               />
               <rect
                 x={x(i) - body / 2}
                 y={Math.min(scale.y(Number(b.open)), scale.y(Number(b.close)))}
                 width={body}
                 height={Math.max(
-                  1,
+                  1.2,
                   Math.abs(scale.y(Number(b.open)) - scale.y(Number(b.close))),
                 )}
                 fill={color}
@@ -584,10 +585,10 @@ export function VideoSpaceChart({
                 0 && (
                 <text
                   x={x(i)}
-                  y={volBottom + 18}
+                  y={plotBottom + 18}
                   textAnchor="middle"
                   fontSize="10"
-                  fill="var(--ui-muted)"
+                  fill="#94a3b8"
                 >
                   {b.date.slice(5)}
                 </text>
@@ -595,25 +596,34 @@ export function VideoSpaceChart({
             </g>
           );
         })}
-        <line
-          x1={left}
-          x2={right}
-          y1={volTop - 8}
-          y2={volTop - 8}
-          stroke="var(--ui-border)"
-        />
-        <text x={left} y={volTop - 13} fontSize="10" fill="var(--ui-muted)">
-          成交量（股 · 紫帽≥2× / 橙帽≥3× · 灰线5日均量含当日 · 蓝点=触/跨线有效K）
-        </text>
-        {ma5VolSegments.map((pts, idx) => (
-          <polyline
-            key={idx}
-            fill="none"
-            stroke="#7f8e9e"
-            strokeWidth="1.2"
-            points={pts}
-          />
-        ))}
+        {showVolume && (
+          <>
+            <line
+              x1={left}
+              x2={right}
+              y1={volTop - 8}
+              y2={volTop - 8}
+              stroke="var(--ui-border)"
+            />
+            <text
+              x={left}
+              y={volTop - 13}
+              fontSize="10"
+              fill="var(--ui-muted)"
+            >
+              成交量（股 · 紫帽≥2× / 橙帽≥3× · 灰线5日均量含当日）
+            </text>
+            {ma5VolSegments.map((pts, idx) => (
+              <polyline
+                key={idx}
+                fill="none"
+                stroke="#7f8e9e"
+                strokeWidth="1.2"
+                points={pts}
+              />
+            ))}
+          </>
+        )}
         {trendline &&
           (() => {
             const firstVis = trendline.first.index - startOffset;
@@ -771,23 +781,61 @@ export function VideoSpaceChart({
         {guides.map((g) => {
           const label = labelMap.get(g.k),
             y = scale.y(g.price),
-            reference = g.k === observation.reference.k;
+            reference = g.k === observation.reference.k,
+            isHalfLine = !Number.isInteger(g.k),
+            span = Math.max(0, right - startX);
           return (
             <g
               key={g.k}
               data-boundary-k={g.k}
+              data-boundary-kind={isHalfLine ? 'half' : 'integer'}
               data-price={g.price}
               data-start={observation.startDate}
             >
-              <line
-                x1={startX}
-                x2={right}
-                y1={y}
-                y2={y}
-                stroke={reference ? 'var(--ui-accent)' : '#7f8e9e'}
-                strokeWidth={reference ? 2 : 1}
-                strokeDasharray={Number.isInteger(g.k) ? undefined : '5 4'}
-              />
+              {isHalfLine ? (
+                span > 0 ? (() => {
+                  const dotXs =
+                    span >= 24
+                      ? HALF_GRID_DOT_FRACTIONS.map((f) => startX + span * f)
+                      : [startX + span / 2];
+                  return (
+                    <g data-half-dots={dotXs.length}>
+                      {dotXs.map((cx, dotIdx) => (
+                        <g key={dotIdx}>
+                          {reference && (
+                            <circle
+                              cx={cx}
+                              cy={y}
+                              r="5.6"
+                              fill="none"
+                              stroke="#d97706"
+                              strokeWidth="1.1"
+                              opacity="0.48"
+                            />
+                          )}
+                          <circle
+                            cx={cx}
+                            cy={y}
+                            r={reference ? '3.2' : '2.6'}
+                            fill="#d97706"
+                            opacity={reference ? '0.96' : '0.88'}
+                          />
+                        </g>
+                      ))}
+                    </g>
+                  );
+                })() : null
+              ) : (
+                <line
+                  x1={startX}
+                  x2={right}
+                  y1={y}
+                  y2={y}
+                  stroke={reference ? '#1d4ed8' : '#64748b'}
+                  strokeWidth={reference ? 1.85 : 1.15}
+                  opacity={reference ? 1 : 0.85}
+                />
+              )}
               {label && (
                 <>
                   <line
@@ -795,17 +843,24 @@ export function VideoSpaceChart({
                     x2={right + 6}
                     y1={y}
                     y2={label.y}
-                    stroke="#a1aebb"
+                    stroke={isHalfLine ? '#e2a94b' : '#a1aebb'}
                   />
                   <text
                     x={right + 9}
                     y={label.y + 4}
                     fontSize="11"
-                    fill={reference ? 'var(--ui-accent)' : 'var(--ui-muted)'}
+                    fontWeight={reference ? '600' : '400'}
+                    fill={
+                      isHalfLine
+                        ? '#b45309'
+                        : reference
+                          ? '#1d4ed8'
+                          : '#475569'
+                    }
                   >
-                    {observation.source.kind === 'HALF' ? 'S' : 'B'}({g.k}){' '}
-                    {price(g.price)}
-                    {floorTag(g.k, observation.source.kind === 'HALF')}
+                    {isHalfLine
+                      ? `50% ${price(g.price)}`
+                      : `${observation.source.kind === 'HALF' ? 'S' : 'B'}(${g.k}) ${price(g.price)}${floorTag(g.k, observation.source.kind === 'HALF')}`}
                   </text>
                 </>
               )}
@@ -829,11 +884,11 @@ export function VideoSpaceChart({
                 data-date={point.date}
                 data-price={point.price}
               >
-                <circle cx={px} cy={py} r="4" fill="var(--ui-accent)" />
+                <circle cx={px} cy={py} r="4" fill="#1d4ed8" />
                 <text
                   x={Math.max(left, Math.min(right - 108, px + 6))}
                   y={Math.max(top + 12, py - 9)}
-                  fill="var(--ui-accent)"
+                  fill="#1d4ed8"
                   fontSize="11"
                 >
                   {point.label} {point.date.slice(5)} {point.price}
@@ -841,10 +896,19 @@ export function VideoSpaceChart({
               </g>
             );
           })}
-        <text x={left} y={height - 10} fontSize="10" fill="var(--ui-muted)">
-          主尺：实线整格、虚线半格 · 蓝线为共同参考 · B(-1/-2/-3) 为盖三层楼参考
+        <text x={left} y={height - 8} fontSize="10" fill="#64748b">
+          实线 = 大格主线 · 琥珀 5 点 = 50% 中轴 · 蓝色/光环 = 当前参考 · LOG 对数轴（{bars.length} 根日线）
         </text>
       </svg>
+      <div className="vs-chart-slider-row">
+        <CandleInspectionControl
+          dates={bars.map((b) => b.date)}
+          date={inspectedBar.date}
+          onDateChange={inspection.select}
+          onBlur={inspection.clear}
+          inputRef={inspection.control}
+        />
+      </div>
       {overlays.length > 0 && (
         <ul className="vs-overlay-legend" aria-label="图表对照尺图例">
           {overlays.map((overlay) => (
@@ -865,14 +929,17 @@ export function VideoSpaceChart({
           ))}
         </ul>
       )}
-      <p>
-        水平线从 {observation.startDate} 开始。
-        {overlays.length > 0 &&
-          `${overlays.map((o) => o.label).join('、')}与主尺共用同一 LOG 价格轴。`}
-        {showLinearCompare && linearCompare?.maxAbsDiffPct !== null &&
-          ` 线性对照仅用于直观对比同花顺默认线性坐标（当前显示格最大偏差 ${linearCompare?.maxAbsDiffPct?.toFixed(2)}%），主尺仍严格保持 LOG 等比。`}
-        日线不推断盘中路径。
-      </p>
+      {hasVisibleExtras && (
+        <p>
+          水平线从 {observation.startDate} 开始。
+          {overlays.length > 0 &&
+            `${overlays.map((o) => o.label).join('、')}与主尺共用同一 LOG 价格轴。`}
+          {showLinearCompare &&
+            linearCompare?.maxAbsDiffPct !== null &&
+            ` 线性对照仅用于直观对比同花顺默认线性坐标（当前显示格最大偏差 ${linearCompare?.maxAbsDiffPct?.toFixed(2)}%），主尺仍严格保持 LOG 等比。`}
+          日线不推断盘中路径。
+        </p>
+      )}
     </figure>
   );
 }

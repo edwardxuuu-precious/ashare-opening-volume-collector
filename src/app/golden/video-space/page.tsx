@@ -247,53 +247,16 @@ function WaveEvidence({ wave }: { wave: WaveCandidate }) {
     </section>
   );
 }
-function Observation({
+function ObservationDetails({
   stock,
   observation,
-  expanded,
-  onExpand,
-  overlays,
   parent,
   rootContext,
-  showPercentLines,
-  onTogglePercentLines,
-  showFibLines,
-  onToggleFibLines,
-  showMaLines,
-  onToggleMaLines,
-  showBoll,
-  onToggleBoll,
-  showTrendline,
-  onToggleTrendline,
-  showLinearCompare,
-  onToggleLinearCompare,
-  onSelectDate,
 }: {
   parent: VideoObservation | null;
   rootContext: VideoObservation | null;
   stock: VerifiedVideoStock;
   observation: Extract<VideoObservation, { kind: 'ready' }>;
-  expanded: boolean;
-  onExpand: () => void;
-  overlays: readonly {
-    id: string;
-    label: string;
-    style: 'comparison' | 'parent' | 'root' | 'fixed' | 'retained';
-    observation: Extract<VideoObservation, { kind: 'ready' }>;
-  }[];
-  showPercentLines: boolean;
-  onTogglePercentLines: () => void;
-  showFibLines: boolean;
-  onToggleFibLines: () => void;
-  showMaLines: boolean;
-  onToggleMaLines: () => void;
-  showBoll: boolean;
-  onToggleBoll: () => void;
-  showTrendline: boolean;
-  onToggleTrendline: () => void;
-  showLinearCompare: boolean;
-  onToggleLinearCompare: () => void;
-  onSelectDate: (date: string) => void;
 }) {
   const o = observation,
     lines = o.spaceLines.some((l) => l.k === o.reference.k)
@@ -501,79 +464,6 @@ function Observation({
           </p>
         )}
       </section>
-      <div className="vs-chart-control">
-        <span>相关空间 · 同一原尺 · LOG</span>
-        <div className="vs-chart-toggles">
-          <label className="vs-check">
-            <input
-              type="checkbox"
-              checked={showPercentLines}
-              onChange={onTogglePercentLines}
-            />
-            25/33.3/66.6/75%
-          </label>
-          <label className="vs-check">
-            <input
-              type="checkbox"
-              checked={showFibLines}
-              onChange={onToggleFibLines}
-            />
-            38.2/61.8%
-          </label>
-          <label className="vs-check">
-            <input
-              type="checkbox"
-              checked={showMaLines}
-              onChange={onToggleMaLines}
-            />
-            MA5/10
-          </label>
-          <label className="vs-check">
-            <input
-              type="checkbox"
-              checked={showBoll}
-              onChange={onToggleBoll}
-            />
-            BOLL(20)
-          </label>
-          <label className="vs-check">
-            <input
-              type="checkbox"
-              checked={showTrendline}
-              onChange={onToggleTrendline}
-            />
-            阴线上影趋势线
-          </label>
-          <label className="vs-check">
-            <input
-              type="checkbox"
-              checked={showLinearCompare}
-              onChange={onToggleLinearCompare}
-            />
-            线性对照
-          </label>
-          <button onClick={onExpand} aria-pressed={expanded}>
-            {expanded
-              ? '聚焦相关空间'
-              : o.location.upper.k < 0
-                ? '展开120根与多格标尺'
-                : '展开120根与0至6标尺'}
-          </button>
-        </div>
-      </div>
-      <VideoSpaceChart
-        stock={stock}
-        observation={o}
-        expanded={expanded}
-        overlays={overlays}
-        showPercentLines={showPercentLines}
-        showFibLines={showFibLines}
-        showMaLines={showMaLines}
-        showBoll={showBoll}
-        showTrendline={showTrendline}
-        showLinearCompare={showLinearCompare}
-        onSelectDate={onSelectDate}
-      />
       <h3>同线开收核对</h3>
       <LineTable
         lines={lines}
@@ -1300,6 +1190,9 @@ export default function VideoSpacePage() {
     ),
     [fixedK, setFixedK] = useState('1'),
     [expanded, setExpanded] = useState(false),
+    [showComparisonOverlays, setShowComparisonOverlays] = useState(false),
+    [showVolume, setShowVolume] = useState(false),
+    [showEffectiveDots, setShowEffectiveDots] = useState(false),
     [showPercentLines, setShowPercentLines] = useState(false),
     [showFibLines, setShowFibLines] = useState(false),
     [showMaLines, setShowMaLines] = useState(false),
@@ -1415,6 +1308,38 @@ export default function VideoSpacePage() {
       : stock;
   const replayDates = viewStock?.history ?? [];
   const replayIndex = replayDates.findIndex((b) => b.date === date);
+  const prevReplayDate =
+    replayIndex > 0 ? replayDates[replayIndex - 1].date : null;
+  const nextReplayDate =
+    replayIndex >= 0 && replayIndex < replayDates.length - 1
+      ? replayDates[replayIndex + 1].date
+      : null;
+  useEffect(() => {
+    if (typeof window === 'undefined' || (!prevReplayDate && !nextReplayDate))
+      return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+        return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      )
+        return;
+      if (event.key === 'ArrowLeft' && prevReplayDate) {
+        event.preventDefault();
+        setDate(prevReplayDate);
+      } else if (event.key === 'ArrowRight' && nextReplayDate) {
+        event.preventDefault();
+        setDate(nextReplayDate);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [prevReplayDate, nextReplayDate]);
   const observation =
     effectiveRulerMode === 'fixed'
       ? fixedObservation
@@ -1580,6 +1505,38 @@ export default function VideoSpacePage() {
   const isCustomStock =
     !videoStocks.some((s) => s.code === code) &&
     !videoExtendedSymbols.some((s) => s.code === code);
+  const activeExtraCount = [
+    showComparisonOverlays && overlays.length > 0,
+    showVolume,
+    showEffectiveDots,
+    showPercentLines,
+    showFibLines,
+    showMaLines,
+    showBoll,
+    showTrendline,
+    showLinearCompare,
+  ].filter(Boolean).length;
+  const chartOverlays = showComparisonOverlays ? overlays : [];
+  const pendingArchived =
+    effectiveRulerMode === 'rule' && observation?.kind === 'pending'
+      ? layers?.retained.find((v) => v.observation.kind === 'ready')
+      : undefined;
+  const pendingFallbackObservation =
+    effectiveRulerMode === 'rule' && observation?.kind === 'pending'
+      ? pendingArchived?.observation.kind === 'ready'
+        ? pendingArchived.observation
+        : fixedObservation?.kind === 'ready'
+          ? fixedObservation
+          : null
+      : null;
+  const rulerModeLabel =
+    effectiveRulerMode === 'rule'
+      ? '规则选尺'
+      : effectiveRulerMode === 'layers'
+        ? '分层观察'
+        : effectiveRulerMode === 'auto'
+          ? '自动平台'
+          : '固定基线';
   return (
     <div className="chip-site video-space">
       <SiteHeader active="video-space" />
@@ -1706,118 +1663,19 @@ export default function VideoSpacePage() {
         </aside>
         <main className="vs-main">
           <div className="vs-heading">
-            <div>
+            <div className="vs-heading-title">
               <h2>
                 {name} <small>{code}</small>
               </h2>
-              <p>
-                {effectiveRulerMode === 'rule'
-                  ? '规则选尺（回放试验）'
-                  : effectiveRulerMode === 'layers'
-                    ? '分层观察（试验）'
-                    : effectiveRulerMode === 'auto'
-                      ? '自动平台空间（试验）'
-                      : '固定基线空间'}{' '}
-                · {stock?.provider === 'BAOSTOCK_INDEX' ? '指数点位' : '不复权'}{' '}
-                · LOG
-              </p>
+              <span className="vs-heading-meta">
+                {rulerModeLabel} ·{' '}
+                {stock?.provider === 'BAOSTOCK_INDEX' ? '指数点位' : '不复权'} ·
+                LOG
+              </span>
             </div>
-            <button
-              onClick={() => {
-                beginLoading(code);
-                setRevision((n) => n + 1);
-              }}
-              disabled={state?.kind === 'loading'}
-            >
-              {state?.kind === 'loading' ? '读取中…' : '刷新已发布行情'}
-            </button>
-          </div>
-          <div className="vs-controls">
-            <label>
-              原尺模式
+            <div className="vs-heading-actions">
               <select
-                aria-label="原尺模式"
-                value={effectiveRulerMode}
-                onChange={(e) =>
-                  setRulerMode(
-                    e.target.value === 'rule'
-                      ? 'rule'
-                      : e.target.value === 'layers'
-                        ? 'layers'
-                        : e.target.value === 'auto'
-                          ? 'auto'
-                          : 'fixed',
-                  )
-                }
-              >
-                {hasFixed && <option value="fixed">固定候选</option>}
-                <option value="auto">自动平台（试验）</option>
-                <option value="layers">分层观察（试验）</option>
-                <option value="rule">规则选尺（回放试验）</option>
-              </select>
-            </label>
-            {effectiveRulerMode === 'layers' && (
-              <>
-                <label>
-                  查看父尺
-                  <select
-                    aria-label="查看父尺"
-                    value={parentId}
-                    onChange={(e) => {
-                      setParentId(e.target.value);
-                      setScale('PARENT');
-                    }}
-                  >
-                    <option value="CURRENT_ROOT">当前 V1 原尺</option>
-                    {parentId !== 'CURRENT_ROOT' &&
-                      !layers?.options.some((o) => o.id === parentId) && (
-                        <option value={parentId} disabled>
-                          当前所选候选在该日尚未启用
-                        </option>
-                      )}
-                    {layers?.options
-                      .filter((o) => o.label !== '当前 V1 原尺')
-                      .map((o) => (
-                        <option key={o.id} value={o.id}>
-                          {o.label}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-                <label>
-                  查看尺度
-                  <select
-                    aria-label="查看尺度"
-                    value={scale}
-                    onChange={(e) =>
-                      setScale(e.target.value === 'HALF' ? 'HALF' : 'PARENT')
-                    }
-                  >
-                    <option value="PARENT">父尺</option>
-                    <option value="HALF">继承半格</option>
-                  </select>
-                </label>
-              </>
-            )}
-            {hasFixed && (
-              <label>
-                固定对照基线
-                <select
-                  aria-label="场景"
-                  value={scenarioId}
-                  onChange={(e) => setScenarioId(e.target.value)}
-                >
-                  {symbolScenarios.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <label>
-              查看交易日
-              <select
+                className="vs-date-select"
                 aria-label="查看交易日"
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
@@ -1833,67 +1691,66 @@ export default function VideoSpacePage() {
                     </option>
                   ))}
               </select>
-            </label>
-            <label>
-              共同参考
-              <select
-                aria-label="共同参考"
-                value={mode}
-                onChange={(e) =>
-                  setMode(
-                    e.target.value === 'FIXED'
-                      ? 'FIXED'
-                      : 'AUTO_PREVIOUS_CLOSE',
-                  )
-                }
-              >
-                <option value="AUTO_PREVIOUS_CLOSE">
-                  自动 · 前收最近整／半格
-                </option>
-                <option value="FIXED">手动固定 k</option>
-              </select>
-            </label>
-            {mode === 'FIXED' && (
-              <label>
-                固定 k
-                <input
-                  aria-label="固定 k"
-                  type="number"
-                  step="0.5"
-                  value={fixedK}
-                  onChange={(e) => setFixedK(e.target.value)}
-                />
-              </label>
-            )}
-          </div>
-          {effectiveRulerMode === 'rule' && (
-            <div className="vs-replay-controls" aria-label="逐日回放控制">
               <button
-                disabled={replayIndex <= 0}
-                onClick={() => setDate(replayDates[replayIndex - 1].date)}
+                type="button"
+                className="vs-compact-btn"
+                onClick={() => setExpanded((v) => !v)}
+                aria-pressed={expanded}
               >
-                上一个实际交易日
+                {expanded ? '40根视角' : '展开120根'}
               </button>
-              <span>{date || '待行情'} · 仅用此前完成数据选尺</span>
               <button
-                disabled={
-                  replayIndex < 0 || replayIndex >= replayDates.length - 1
-                }
-                onClick={() => setDate(replayDates[replayIndex + 1].date)}
+                type="button"
+                className="vs-compact-btn"
+                onClick={() => {
+                  beginLoading(code);
+                  setRevision((n) => n + 1);
+                }}
+                disabled={state?.kind === 'loading'}
               >
-                下一个实际交易日
+                {state?.kind === 'loading' ? '读取中…' : '刷新'}
               </button>
             </div>
-          )}
-          {effectiveRulerMode === 'rule' && layers && (
-            <RuleEvidence layers={layers} />
-          )}
-          {state?.kind === 'loading' && (
-            <output>
-              {stock
-                ? `正在刷新；暂保留已核验数据日 ${stock.asOf}。`
-                : '正在读取并核验行情数据…'}
-            </output>
+          </div>
+          <div className="vs-replay-controls" aria-label="逐日回放控制">
+            <button
+              type="button"
+              className="vs-step-btn"
+              disabled={!prevReplayDate}
+              onClick={() => prevReplayDate && setDate(prevReplayDate)}
+            >
+              ← 上一个交易日
+            </button>
+            <div className="vs-replay-meta">
+              <strong>{date || '待行情'}</strong>
+              {replayIndex >= 0 && (
+                <span>
+                  第 {replayIndex + 1}/{replayDates.length} 日 · 键盘 ← / →
+                </span>
+              )}
+              {observation?.kind === 'ready' && (
+                <span className="vs-replay-ref">
+                  参考 {observation.source.kind === 'HALF' ? 'S' : 'B'}(
+                  {observation.reference.k}) {money(observation.reference.price)}
+                  {observation.risingExtended
+                    ? ' · 上涨延展'
+                    : observation.source.kind === 'HALF'
+                      ? ' · 继承半格'
+                      : ''}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="vs-step-btn"
+              disabled={!nextReplayDate}
+              onClick={() => nextReplayDate && setDate(nextReplayDate)}
+            >
+              下一个交易日 →
+            </button>
+          </div>
+          {state?.kind === 'loading' && !stock && (
+            <output className="vs-status-note">正在读取并核验行情数据…</output>
           )}
           {state?.kind === 'error' && (
             <p className="vs-error" role="alert">
@@ -1902,6 +1759,270 @@ export default function VideoSpacePage() {
                 ? ` 刷新未成功，继续展示旧数据日 ${stock.asOf}。`
                 : ' 本标的暂停判读，可切换其他标的。'}
             </p>
+          )}
+          {observation?.kind === 'pending' && (
+            <output className="vs-error">{observation.reason}</output>
+          )}
+          {stock && observation?.kind === 'ready' && (
+            <VideoSpaceChart
+              stock={viewStock ?? stock}
+              observation={observation}
+              expanded={expanded}
+              overlays={chartOverlays}
+              showVolume={showVolume}
+              showEffectiveDots={showEffectiveDots}
+              showPercentLines={showPercentLines}
+              showFibLines={showFibLines}
+              showMaLines={showMaLines}
+              showBoll={showBoll}
+              showTrendline={showTrendline}
+              showLinearCompare={showLinearCompare}
+              onSelectDate={(nextDate) => setDate(nextDate)}
+            />
+          )}
+          {viewStock && pendingFallbackObservation && (
+            <section aria-label="归档大格对照" className="vs-fallback-chart">
+              <h3>
+                {pendingArchived ? '归档大格对照' : '固定基线原大格对照'} ·
+                当前自动主尺待核
+              </h3>
+              <VideoSpaceChart
+                stock={viewStock}
+                observation={pendingFallbackObservation}
+                expanded={expanded}
+                overlays={
+                  showComparisonOverlays
+                    ? overlays.filter((v) =>
+                        pendingArchived
+                          ? v.id !== `retained:${pendingArchived.id}`
+                          : v.id !== 'fixed',
+                      )
+                    : []
+                }
+                showVolume={showVolume}
+                showEffectiveDots={showEffectiveDots}
+                showPercentLines={showPercentLines}
+                showFibLines={showFibLines}
+                showMaLines={showMaLines}
+                showBoll={showBoll}
+                showTrendline={showTrendline}
+                showLinearCompare={showLinearCompare}
+                onSelectDate={(nextDate) => setDate(nextDate)}
+              />
+            </section>
+          )}
+          <details className="vs-advanced-drawer">
+            <summary>
+              <span>显示设置与原尺参数</span>
+              <span className="vs-drawer-summary-meta">
+                {activeExtraCount > 0
+                  ? `已开启 ${activeExtraCount} 项叠加 · ${rulerModeLabel}`
+                  : `默认纯净K线 · ${rulerModeLabel} · 展开可开成交量/对照尺/指标`}
+              </span>
+            </summary>
+            <div className="vs-drawer-body">
+              <div className="vs-drawer-toggles" aria-label="图表叠加开关">
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showComparisonOverlays}
+                    onChange={() => setShowComparisonOverlays((v) => !v)}
+                  />
+                  对照尺虚线
+                  {overlays.length > 0 ? `（${overlays.length}）` : ''}
+                </label>
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showVolume}
+                    onChange={() => setShowVolume((v) => !v)}
+                  />
+                  成交量与5日均量
+                </label>
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showEffectiveDots}
+                    onChange={() => setShowEffectiveDots((v) => !v)}
+                  />
+                  有效K标记点
+                </label>
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showPercentLines}
+                    onChange={() => setShowPercentLines((v) => !v)}
+                  />
+                  25/33.3/66.6/75%
+                </label>
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showFibLines}
+                    onChange={() => setShowFibLines((v) => !v)}
+                  />
+                  38.2/61.8%
+                </label>
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showMaLines}
+                    onChange={() => setShowMaLines((v) => !v)}
+                  />
+                  MA5/10
+                </label>
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showBoll}
+                    onChange={() => setShowBoll((v) => !v)}
+                  />
+                  BOLL(20)
+                </label>
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showTrendline}
+                    onChange={() => setShowTrendline((v) => !v)}
+                  />
+                  阴线上影趋势线
+                </label>
+                <label className="vs-check">
+                  <input
+                    type="checkbox"
+                    checked={showLinearCompare}
+                    onChange={() => setShowLinearCompare((v) => !v)}
+                  />
+                  线性对照
+                </label>
+              </div>
+              <div className="vs-controls">
+                <label>
+                  原尺模式
+                  <select
+                    aria-label="原尺模式"
+                    value={effectiveRulerMode}
+                    onChange={(e) =>
+                      setRulerMode(
+                        e.target.value === 'rule'
+                          ? 'rule'
+                          : e.target.value === 'layers'
+                            ? 'layers'
+                            : e.target.value === 'auto'
+                              ? 'auto'
+                              : 'fixed',
+                      )
+                    }
+                  >
+                    {hasFixed && <option value="fixed">固定候选</option>}
+                    <option value="auto">自动平台（试验）</option>
+                    <option value="layers">分层观察（试验）</option>
+                    <option value="rule">规则选尺（回放试验）</option>
+                  </select>
+                </label>
+                {effectiveRulerMode === 'layers' && (
+                  <>
+                    <label>
+                      查看父尺
+                      <select
+                        aria-label="查看父尺"
+                        value={parentId}
+                        onChange={(e) => {
+                          setParentId(e.target.value);
+                          setScale('PARENT');
+                        }}
+                      >
+                        <option value="CURRENT_ROOT">当前 V1 原尺</option>
+                        {parentId !== 'CURRENT_ROOT' &&
+                          !layers?.options.some((o) => o.id === parentId) && (
+                            <option value={parentId} disabled>
+                              当前所选候选在该日尚未启用
+                            </option>
+                          )}
+                        {layers?.options
+                          .filter((o) => o.label !== '当前 V1 原尺')
+                          .map((o) => (
+                            <option key={o.id} value={o.id}>
+                              {o.label}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                    <label>
+                      查看尺度
+                      <select
+                        aria-label="查看尺度"
+                        value={scale}
+                        onChange={(e) =>
+                          setScale(e.target.value === 'HALF' ? 'HALF' : 'PARENT')
+                        }
+                      >
+                        <option value="PARENT">父尺</option>
+                        <option value="HALF">继承半格</option>
+                      </select>
+                    </label>
+                  </>
+                )}
+                {hasFixed && (
+                  <label>
+                    固定对照基线
+                    <select
+                      aria-label="场景"
+                      value={scenarioId}
+                      onChange={(e) => setScenarioId(e.target.value)}
+                    >
+                      {symbolScenarios.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label>
+                  共同参考
+                  <select
+                    aria-label="共同参考"
+                    value={mode}
+                    onChange={(e) =>
+                      setMode(
+                        e.target.value === 'FIXED'
+                          ? 'FIXED'
+                          : 'AUTO_PREVIOUS_CLOSE',
+                      )
+                    }
+                  >
+                    <option value="AUTO_PREVIOUS_CLOSE">
+                      自动 · 前收最近整／半格
+                    </option>
+                    <option value="FIXED">手动固定 k</option>
+                  </select>
+                </label>
+                {mode === 'FIXED' && (
+                  <label>
+                    固定 k
+                    <input
+                      aria-label="固定 k"
+                      type="number"
+                      step="0.5"
+                      value={fixedK}
+                      onChange={(e) => setFixedK(e.target.value)}
+                    />
+                  </label>
+                )}
+              </div>
+            </div>
+          </details>
+          {stock && observation?.kind === 'ready' && (
+            <ObservationDetails
+              stock={viewStock ?? stock}
+              observation={observation}
+              parent={layered ? (layers?.parent ?? null) : null}
+              rootContext={layered ? (layers?.rootContext ?? null) : null}
+            />
+          )}
+          {effectiveRulerMode === 'rule' && layers && (
+            <RuleEvidence layers={layers} />
           )}
           {layered && layers && (
             <section className="vs-ruler">
@@ -1946,64 +2067,6 @@ export default function VideoSpacePage() {
                 1/2、自动下降平台与启用时点为工程约定；作者完整公式未知。
               </p>
             </section>
-          )}
-          {observation?.kind === 'pending' && (
-            <output className="vs-error">{observation.reason}</output>
-          )}
-          {viewStock &&
-            effectiveRulerMode === 'rule' &&
-            observation?.kind === 'pending' &&
-            (() => {
-              const archived = layers?.retained.find(
-                (v) => v.observation.kind === 'ready',
-              );
-              const original =
-                archived?.observation.kind === 'ready'
-                  ? archived.observation
-                  : fixedObservation;
-              if (original?.kind !== 'ready') return null;
-              return (
-                <section aria-label="归档大格对照">
-                  <h3>
-                    {archived ? '归档大格对照' : '固定基线原大格对照'} ·
-                    当前自动主尺待核
-                  </h3>
-                  <VideoSpaceChart
-                    stock={viewStock}
-                    observation={original}
-                    expanded={expanded}
-                    overlays={overlays.filter((v) =>
-                      archived
-                        ? v.id !== `retained:${archived.id}`
-                        : v.id !== 'fixed',
-                    )}
-                  />
-                </section>
-              );
-            })()}
-          {stock && observation?.kind === 'ready' && (
-            <Observation
-              stock={viewStock ?? stock}
-              observation={observation}
-              expanded={expanded}
-              onExpand={() => setExpanded((v) => !v)}
-              overlays={overlays}
-              parent={layered ? (layers?.parent ?? null) : null}
-              rootContext={layered ? (layers?.rootContext ?? null) : null}
-              showPercentLines={showPercentLines}
-              onTogglePercentLines={() => setShowPercentLines((v) => !v)}
-              showFibLines={showFibLines}
-              onToggleFibLines={() => setShowFibLines((v) => !v)}
-              showMaLines={showMaLines}
-              onToggleMaLines={() => setShowMaLines((v) => !v)}
-              showBoll={showBoll}
-              onToggleBoll={() => setShowBoll((v) => !v)}
-              showTrendline={showTrendline}
-              onToggleTrendline={() => setShowTrendline((v) => !v)}
-              showLinearCompare={showLinearCompare}
-              onToggleLinearCompare={() => setShowLinearCompare((v) => !v)}
-              onSelectDate={(nextDate) => setDate(nextDate)}
-            />
           )}
           {stock && (
             <Comparison
