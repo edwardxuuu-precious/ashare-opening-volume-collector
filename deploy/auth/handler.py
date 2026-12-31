@@ -348,7 +348,7 @@ def handle_request(event, context, issued_cookies):
                     raw_doc = gzip.decompress(raw_doc)
                 current = json.loads(raw_doc)
             except ClientError as exc:
-                if exc.response['Error']['Code'] not in ('NoSuchKey', '404'):
+                if exc.response['Error']['Code'] not in ('NoSuchKey', '404', 'AccessDenied'):
                     raise
                 obj = {}
                 current = {'schema': 'stock.manual-board.v1', 'revision': 0, 'updated_at': '', 'items': []}

@@ -72,6 +72,20 @@ class ManualBoardAuthCases(unittest.TestCase):
         self.assertEqual(self.request('GET')['statusCode'], 401)
         self.assertEqual(self.request('POST', {'schema': 'stock.manual-board.v1', 'revision': 0, 'items': []})['statusCode'], 401)
 
+    def test_missing_object_concealed_as_access_denied_returns_empty_board(self):
+        orig_get = self.s3.get_object
+        def deny_missing(Bucket, Key):
+            if Key not in self.s3.store:
+                raise FakeClientError('AccessDenied')
+            return orig_get(Bucket, Key)
+        self.s3.get_object = deny_missing
+        try:
+            r = self.request('GET')
+            self.assertEqual(r['statusCode'], 200)
+            self.assertEqual(json.loads(r['body'])['items'], [])
+        finally:
+            self.s3.get_object = orig_get
+
     def test_empty_get_then_post_save_and_cas_conflict(self):
         r0 = self.request('GET')
         self.assertEqual(r0['statusCode'], 200)
