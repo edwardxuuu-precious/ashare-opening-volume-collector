@@ -16,9 +16,10 @@
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  padding: 6px 4px;
+  padding: 6px 2px;
   font-size: 11px;
-  line-height: 1.25;
+  line-height: 1.2;
+  white-space: nowrap;
   color: var(--ui-muted);
   background: var(--ui-background);
   border: 1px solid var(--ui-border);
@@ -114,7 +115,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 8px 9px !important;
+  padding: 8px 6px !important;
   text-align: left;
   border: 0 !important;
   border-bottom: 1px solid var(--ui-border) !important;
@@ -136,7 +137,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
 }
 
 .ss-row-name {
@@ -198,7 +199,7 @@
 
 .ss-tag {
   font-size: 10px;
-  padding: 1px 5px;
+  padding: 1px 4px;
   border-radius: 4px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

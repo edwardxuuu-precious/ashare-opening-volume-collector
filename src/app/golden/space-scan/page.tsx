@@ -59,19 +59,19 @@ const BUCKET_META: readonly {
 }[] = [
   {
     id: 'FLOOR_SHRINK',
-    label: '大格底·缩量',
+    label: '缩量筑底',
     defaultSort: 'SHRINK',
     hint: '贴近大格底线 B(k)（k≥1）≤2% 且 20日量比 ≤0.55×（地量前3或≤5日均量65%），已剔除一字跌停封死。',
   },
   {
     id: 'LINE_SURGE',
-    label: '踩线·3-5×放量',
+    label: '放量踩线',
     defaultSort: 'SURGE',
     hint: '贴近或跨越大格主线 / 50% 中轴（≤2.5% 或跨线）且较昨或前5日均量 ≥3×（优先标注 3–5× 区间）。',
   },
   {
     id: 'FLOOR_NEAR',
-    label: '全部大格底≤2%',
+    label: '全部底≤2%',
     defaultSort: 'CLOSEST',
     hint: '全市场所有贴近大格底线 B(k)（k≥1）≤2% 的非一字跌停个股，方便按量比/跌深/振幅自由翻阅。',
   },
@@ -576,12 +576,12 @@ export default function SpaceScanPage() {
                         ) : row.buckets.includes('FLOOR_SHRINK') ? (
                           <span className="ss-tag ss-tag-shrink">
                             {row.vol_rank_20 === 1
-                              ? `20日地量 ${row.ratio_ma20?.toFixed(2) ?? ''}×`
+                              ? `地量 ${row.ratio_ma20?.toFixed(2) ?? ''}×`
                               : `缩量 ${row.ratio_ma20?.toFixed(2) ?? ''}×`}
                           </span>
                         ) : (
                           <span className="ss-tag ss-tag-muted">
-                            20日量 {row.ratio_ma20?.toFixed(2) ?? '—'}×
+                            量 {row.ratio_ma20?.toFixed(2) ?? '—'}×
                           </span>
                         )}
                       </span>
