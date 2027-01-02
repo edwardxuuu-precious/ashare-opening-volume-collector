@@ -21,8 +21,8 @@ on:
         description: Internal daily allowance primary, evening or overnight
         type: string
   schedule:
-    # 15:40 Shanghai, with unchanged 21:20 / next-day 02:20 bounded catch-up runs.
-    - cron: '40 7 * * *'
+    # 17:00 Shanghai primary fallback (if collector close stalls), plus 21:20 / next-day 02:20 bounded catch-up runs.
+    - cron: '0 9 * * *'
     - cron: '20 13 * * *'
     - cron: '20 18 * * *'
   workflow_run:

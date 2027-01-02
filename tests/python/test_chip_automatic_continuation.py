@@ -74,7 +74,7 @@ class AutomaticSlots(unittest.TestCase):
         self.assertNotIn('repair_key',result)
 
     def test_one_repair_across_primary_collector_evening_and_overnight(self):
-        values={};client=MarkerClient()
+        values={g.COLLECTOR_STATUS:collector(publishedAt=DAY+'T15:41:00+08:00')};client=MarkerClient()
         def fetch(key):return values.get(key,client.objects.get(key))
         def claim(key,value):
             operation=g.claim_slot if key.startswith(g.AUTOMATIC_PREFIX) else g.claim_repair

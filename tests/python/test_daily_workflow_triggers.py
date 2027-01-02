@@ -121,7 +121,7 @@ class DailyWorkflowTriggers(unittest.TestCase):
             with self.subTest(workflow=filename):
                 self.assertIn('  schedule:', text)
                 if filename == 'chips.yml':
-                    for cron in ('40 7 * * *', '20 13 * * *', '20 18 * * *'):
+                    for cron in ('0 9 * * *', '20 13 * * *', '20 18 * * *'):
                         self.assertIn(f"cron: '{cron}'", text)
                 else:
                     self.assertIn("cron: '40 13,18 * * 1-5'", text)

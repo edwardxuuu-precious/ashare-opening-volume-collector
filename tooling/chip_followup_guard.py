@@ -15,10 +15,13 @@ CN = timezone(timedelta(hours=8))
 MANIFEST = 'data/chips/daily/manifest.json'
 LEASE = 'collector/chips/lease.json'
 COLLECTOR_STATUS = 'data/collection-status.json'
+REFRESH_STATUS = 'collector/refresh-status.json'
 CHIP_STATUS = 'data/chips/daily/status.json'
 REPAIR_PREFIX = 'collector/chips/followup-repair/'
 AUTOMATIC_PREFIX = 'collector/chips/automatic-slots/'
 AUTOMATIC_SLOTS = ('primary', 'evening', 'overnight')
+PRICE_REQUIRED_FROM = '2026-09-21'
+PRIMARY_COLLECTOR_WAIT_UNTIL = '17:00'
 MAX_METADATA_BYTES = 1000000
 
 
@@ -170,17 +173,75 @@ def valid_input_time(stamp, day, now):
         local_day == now.astimezone(CN).date().isoformat() and valid_repair_time(now, day)))
 
 
+def _collector_target_date(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+        raise ValueError('INVALID_COLLECTOR_TARGET_DATE')
+    try: date.fromisoformat(value)
+    except ValueError: raise ValueError('INVALID_COLLECTOR_TARGET_DATE') from None
+    return value
+
+
+def _validate_collector_completion(target):
+    if not isinstance(target, dict):
+        raise ValueError('INVALID_COLLECTOR_STATUS')
+    for name in ('dataComplete', 'priceDataComplete'):
+        if name in target and type(target[name]) is not bool:
+            raise ValueError('INVALID_COLLECTOR_COMPLETION')
+
+
+def collector_source_held(status):
+    total = status.get('pendingCount')
+    blocked = status.get('sourceBlockedCount')
+    return (type(total) is int and total > 0 and type(blocked) is int and blocked == total
+        and type(status.get('unprocessedCount')) is int and status['unprocessedCount'] == 0
+        and type(status.get('retryableCount')) is int and status['retryableCount'] == 0
+        and type(status.get('automaticActionableCount')) is int and status['automaticActionableCount'] == 0)
+
+
+def collector_target_ready(target, day):
+    _validate_collector_completion(target)
+    if target.get('dataComplete') is True and (day < PRICE_REQUIRED_FROM or target.get('priceDataComplete') is True):
+        return True
+    return day >= PRICE_REQUIRED_FROM and target.get('priceDataComplete') is True and collector_source_held(target)
+
+
+def collector_ready_for_primary(status, day, refresh_status=None):
+    if status is not None:
+        if not isinstance(status, dict):
+            raise ValueError('INVALID_COLLECTOR_STATUS')
+        target_date = _collector_target_date(status.get('targetDate'))
+        _validate_collector_completion(status)
+        if target_date == day:
+            return collector_target_ready(status, day)
+    if refresh_status is not None:
+        if not isinstance(refresh_status, dict):
+            raise ValueError('INVALID_COLLECTOR_STATUS')
+        if 'targets' in refresh_status:
+            targets = refresh_status['targets']
+            if not isinstance(targets, dict):
+                raise ValueError('INVALID_COLLECTOR_STATUS')
+            if day in targets:
+                return collector_target_ready(targets[day], day)
+        _validate_collector_completion(refresh_status)
+        if refresh_status.get('targetDate') is not None:
+            if _collector_target_date(refresh_status['targetDate']) == day:
+                return collector_target_ready(refresh_status, day)
+    return False
+
+
+def primary_waiting_for_collector(now, day, collector_status=None, refresh_status=None):
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError('AWARE_CLOCK_REQUIRED')
+    return (now.astimezone(CN).strftime('%H:%M') < PRIMARY_COLLECTOR_WAIT_UNTIL
+        and not collector_ready_for_primary(collector_status, day, refresh_status))
+
+
 def collector_progress(status, day, generated, now):
     if status is None: return None, 'COLLECTOR_PROGRESS_REQUIRED'
     if not isinstance(status, dict): raise ValueError('INVALID_COLLECTOR_STATUS')
-    target = status.get('targetDate')
-    if not isinstance(target, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', target):
-        raise ValueError('INVALID_COLLECTOR_TARGET_DATE')
-    try: date.fromisoformat(target)
-    except ValueError: raise ValueError('INVALID_COLLECTOR_TARGET_DATE') from None
+    target = _collector_target_date(status.get('targetDate'))
     if target != day: return None, 'COLLECTOR_TARGET_NOT_TODAY'
-    for name in ('dataComplete', 'priceDataComplete'):
-        if name in status and type(status[name]) is not bool: raise ValueError('INVALID_COLLECTOR_COMPLETION')
+    _validate_collector_completion(status)
     if status.get('dataComplete') is not True and status.get('priceDataComplete') is not True:
         return None, 'COLLECTOR_NOT_COMPLETE'
     times = []
@@ -290,7 +351,7 @@ def claim_input_repair(result, fetch, started, clock, claim):
     return {**result, 'should_run': 'true', 'max_minutes': str(minutes)}
 
 
-def decide(now, manifest, lease, collector_status=None, repair_marker=None, *, chip_status=None):
+def decide(now, manifest, lease, collector_status=None, repair_marker=None, *, chip_status=None, refresh_status=None):
     gate = time_gate(now)
     if gate['action'] != 'READY': return gate
     published = manifest_day(manifest)
@@ -306,6 +367,9 @@ def decide(now, manifest, lease, collector_status=None, repair_marker=None, *, c
             'checkpoint_dataset_id': chip_status['dataset_id']}
     if published == gate['as_of'] and adopted(manifest):
         return repair_decision(gate, now, manifest, collector_status, repair_marker)
+    if (slot == 'primary' and published != gate['as_of']
+            and primary_waiting_for_collector(now, gate['as_of'], collector_status, refresh_status)):
+        return {**gate, 'action': 'SKIP', 'reason': 'WAITING_FOR_COLLECTOR_CLOSE'}
     return {**gate, 'action': 'RUN', 'reason': 'TODAY_NOT_PUBLISHED',
         'automatic_slot': slot, 'slot_key': automatic_key(gate['as_of'], slot)}
 
@@ -326,6 +390,14 @@ def run_guard(fetch, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep,
         marker = fetch(repair_key(gate['as_of']))
         collector = fetch(COLLECTOR_STATUS) if marker is None else None
         now = clock(); result = decide(now, manifest, lease, collector, marker, chip_status=status)
+    elif result['reason'] == 'WAITING_FOR_COLLECTOR_CLOSE':
+        collector = fetch(COLLECTOR_STATUS)
+        ready = collector_ready_for_primary(collector, gate['as_of'])
+        refresh = None
+        if not ready and (collector is None or collector.get('targetDate') != gate['as_of']):
+            refresh = fetch(REFRESH_STATUS)
+        now = clock()
+        result = decide(now, manifest, lease, collector, chip_status=status, refresh_status=refresh)
     if result['as_of'] != gate['as_of']: raise ValueError('DAY_CHANGED_DURING_GUARD')
     minutes = compute_minutes(started, now)
     if result['action'] == 'RUN' and minutes < 2: raise ValueError('FOLLOWUP_BUDGET_EXHAUSTED')
@@ -432,6 +504,15 @@ def run_automatic_guard(fetch, slot, target=None, *, clock=lambda: datetime.now(
         if result['action'] == 'SKIP':
             return {**result, 'should_run': 'false', 'max_minutes': '0'}
         return claim_input_repair(result, fetch, started, clock, claim)
+    if (slot == 'primary' and not pending and published != gate['as_of']
+            and clock().astimezone(CN).strftime('%H:%M') < PRIMARY_COLLECTOR_WAIT_UNTIL):
+        collector = fetch(COLLECTOR_STATUS)
+        ready = collector_ready_for_primary(collector, gate['as_of'])
+        if not ready and (collector is None or collector.get('targetDate') != gate['as_of']):
+            ready = collector_ready_for_primary(collector, gate['as_of'], fetch(REFRESH_STATUS))
+        if not ready:
+            return {**gate, 'action': 'SKIP', 'reason': 'WAITING_FOR_COLLECTOR_CLOSE',
+                'should_run': 'false', 'max_minutes': '0'}
     key = automatic_key(gate['as_of'], slot)
     existing = fetch(key)
     now = clock()
@@ -469,7 +550,8 @@ def concentration_due(result, manifest, fetch):
         return True
     if (manifest is None or manifest_day(manifest) != result['as_of']
             or result['reason'] in ('CHIP_WRITER_ACTIVE', 'WORKER_CLEANUP_NOT_CONFIRMED',
-                                    'AUTOMATIC_SLOT_CLAIM_CONFLICT', 'DAILY_MODEL_INPUT_REPAIR_CLAIM_CONFLICT')):
+                                    'AUTOMATIC_SLOT_CLAIM_CONFLICT', 'DAILY_MODEL_INPUT_REPAIR_CLAIM_CONFLICT',
+                                    'WAITING_FOR_COLLECTOR_CLOSE')):
         return False
     from backend.chips.concentration_publication import PUBLICATION, catchup_due
     return catchup_due(manifest, fetch(PUBLICATION))
@@ -487,7 +569,7 @@ def main():
     if event_name == 'workflow_run':
         trusted_event(event)
     elif event_name == 'schedule':
-        cron_slots = {'40 7 * * *':'primary','20 13 * * *':'evening','20 18 * * *':'overnight'}
+        cron_slots = {'0 9 * * *':'primary','20 13 * * *':'evening','20 18 * * *':'overnight'}
         slot = cron_slots.get(event.get('schedule'))
         if slot is None:
             raise ValueError('UNTRUSTED_CHIP_SCHEDULE')

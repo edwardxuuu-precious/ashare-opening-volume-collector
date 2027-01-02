@@ -28,17 +28,19 @@ class ChipGitHub(FakeGitHub):
 
 class ChipMilestoneTests(unittest.TestCase):
     def test_exact_boundaries_and_fixed_budget(self):
-        for clock, slot, day in (
-            ("15:40", "primary", "2026-09-08"),
-            ("21:19", "primary", "2026-09-08"),
-            ("21:20", "evening", "2026-09-08"),
-            ("23:57", "evening", "2026-09-08"),
-            ("02:20", "overnight", "2026-09-07"),
-            ("07:02", "overnight", "2026-09-07"),
-            ("15:39", "overnight", "2026-09-07"),
+        ready = status(targets={"2026-09-08": {"dataComplete": True}})
+        for clock, slot, day, saved in (
+            ("15:40", "primary", "2026-09-08", ready),
+            ("17:00", "primary", "2026-09-08", status()),
+            ("21:19", "primary", "2026-09-08", status()),
+            ("21:20", "evening", "2026-09-08", status()),
+            ("23:57", "evening", "2026-09-08", status()),
+            ("02:20", "overnight", "2026-09-07", status()),
+            ("07:02", "overnight", "2026-09-07", status()),
+            ("15:39", "overnight", "2026-09-07", status()),
         ):
             with self.subTest(clock=clock):
-                work, reason = choose_chip_work(status(), at(clock))
+                work, reason = choose_chip_work(saved, at(clock))
                 self.assertEqual(reason, "due")
                 self.assertEqual(work, {"mode": "collect", "as_of": day,
                     "auto_slot": slot, "automatic_origin": "aws-watchdog", "max_minutes": "285"})
@@ -69,8 +71,8 @@ class ChipWakeupTests(unittest.TestCase):
         s3, github = MemoryS3(status()), ChipGitHub()
         s3.data[STATE_KEY] = {"attempts": {"close:2026-09-08": {
             "lastDispatchAt": at().isoformat(), "runId": 88}}}
-        first = dispatch_chips_once({}, s3, "bucket", lambda: github, at("15:42"))
-        duplicate = dispatch_chips_once({}, s3, "bucket", lambda: github, at("15:47"))
+        first = dispatch_chips_once({}, s3, "bucket", lambda: github, at("17:02"))
+        duplicate = dispatch_chips_once({}, s3, "bucket", lambda: github, at("17:07"))
         evening = dispatch_chips_once({}, s3, "bucket", lambda: github, at("21:22"))
         self.assertTrue(first["dispatched"])
         self.assertEqual(duplicate["reason"], "chip_slot_already_claimed")
