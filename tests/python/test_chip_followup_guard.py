@@ -69,7 +69,8 @@ class Followup(unittest.TestCase):
         early=g.run_guard(forbidden,Clock('2026-10-26T10:00:00'))
         self.assertFalse(g.concentration_due(early,None,forbidden))
         day='2026-10-26'
-        for reason in ('CHIP_WRITER_ACTIVE','WORKER_CLEANUP_NOT_CONFIRMED','AUTOMATIC_SLOT_CLAIM_CONFLICT'):
+        for reason in ('CHIP_WRITER_ACTIVE','WORKER_CLEANUP_NOT_CONFIRMED',
+                       'AUTOMATIC_SLOT_CLAIM_CONFLICT','WAITING_FOR_COLLECTOR_CLOSE'):
             self.assertFalse(g.concentration_due(dict(early,reason=reason),manifest(day),forbidden))
         self.assertTrue(g.concentration_due({'should_run':'true'},None,forbidden))
 
@@ -94,7 +95,9 @@ class Followup(unittest.TestCase):
         self.assertEqual(clock.waits,[600])
     def test_wait_is_deducted_from_original_budget(self):
         clock=Clock('2026-10-26T15:30:00')
-        r=g.run_guard(lambda key:manifest() if key==g.MANIFEST else None,clock,clock.sleep,lambda *_:True)
+        ready={'targetDate':'2026-10-26','dataComplete':True,'priceDataComplete':True}
+        r=g.run_guard(lambda key:manifest() if key==g.MANIFEST else ready if key==g.COLLECTOR_STATUS else None,
+            clock,clock.sleep,lambda *_:True)
         self.assertEqual(r['should_run'],'true');self.assertEqual(r['max_minutes'],'275')
         self.assertEqual(r['wait_seconds'],600)
     def test_no_wait_retains_maximum_budget(self):
@@ -136,6 +139,18 @@ class TrustAndTransport(unittest.TestCase):
             self.assertEqual(g.read_metadata(Client(b),'INVENTED',g.MANIFEST),value)
         for b in (b' '*1000001,gzip.compress(b' '*1000001)):
             with self.assertRaises(ValueError):g.read_metadata(Client(b),'INVENTED',g.MANIFEST)
+        prefix,suffix=b'{"pad":"',b'"}'
+        over_manifest=prefix+(b'a'*(g.MAX_METADATA_BYTES+1-len(prefix)-len(suffix)))+suffix
+        at_refresh_limit=prefix+(b'a'*(g.MAX_REFRESH_STATUS_BYTES-len(prefix)-len(suffix)))+suffix
+        over_refresh_limit=prefix+(b'a'*(g.MAX_REFRESH_STATUS_BYTES+1-len(prefix)-len(suffix)))+suffix
+        for payload in (over_manifest,at_refresh_limit):
+            for encoded in (payload,gzip.compress(payload)):
+                self.assertEqual(len(g.read_metadata(Client(encoded),'INVENTED',g.REFRESH_STATUS)['pad']),
+                                 len(payload)-len(prefix)-len(suffix))
+        for encoded in (over_manifest,gzip.compress(over_manifest)):
+            with self.assertRaises(ValueError):g.read_metadata(Client(encoded),'INVENTED',g.MANIFEST)
+        for encoded in (over_refresh_limit,gzip.compress(over_refresh_limit)):
+            with self.assertRaises(ValueError):g.read_metadata(Client(encoded),'INVENTED',g.REFRESH_STATUS)
     def test_access_denied_is_not_treated_as_missing(self):
         class Missing(Exception):response={'Error':{'Code':'NoSuchKey'}}
         class Denied(Exception):response={'Error':{'Code':'AccessDenied'}}

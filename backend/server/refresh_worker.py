@@ -550,9 +550,9 @@ def run(args, publisher):
         persist()
         # The small cache is durable every 50 completions without uploading the full archive.
         publisher.put_json('collector/refresh-state.json', cache)
+        publisher.publish_status(status)
         publisher.put_json('collector/refresh-status.json', dict(status,
             targets={d:dict(t.get('summary', {})) for d,t in cache['targets'].items()}))
-        publisher.publish_status(status)
         collect.write_json(root/'worker-state.json', status)
         collect.write_json(out/'run-status.json', status)
         if final: publisher.save_checkpoint(refresh=status.get('outcome') != 'failed')

@@ -1185,6 +1185,31 @@ class RefreshWorkerTests(unittest.TestCase):
         self.assertEqual(status['error'], 'ValueError')
         self.assertIn('coverage', status['errorDetail'])
 
+    def test_sync_publishes_collection_status_before_refresh_status(self):
+        self.codes = CODES
+        self.clock = Clock('2026-09-08T15:35:00+08:00')
+        self.write('refresh-state.json', dict(version=1, targets={TODAY: dict(
+            openings=dict.fromkeys(CODES, 10))}))
+
+        self.assertEqual(self.run_worker(handler=lambda task: worker.refresh.fetch(task),
+                                         phase='close', target=TODAY,
+                                         spot_fetch=spot_frame), 0)
+
+        status_writes = [
+            (entry['Key'], json.loads(entry['Body']))
+            for entry in self.client.writes
+            if entry['Key'] in ('data/collection-status.json', 'collector/refresh-status.json')
+        ]
+        self.assertGreaterEqual(len(status_writes), 2)
+        self.assertEqual(len(status_writes) % 2, 0)
+        for index in range(0, len(status_writes), 2):
+            self.assertEqual(
+                [status_writes[index][0], status_writes[index + 1][0]],
+                ['data/collection-status.json', 'collector/refresh-status.json'],
+            )
+        self.assertTrue(status_writes[-2][1]['dataComplete'])
+        self.assertTrue(status_writes[-1][1]['dataComplete'])
+
 
 if __name__ == '__main__':
     unittest.main()

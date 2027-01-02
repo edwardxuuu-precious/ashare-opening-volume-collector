@@ -131,6 +131,45 @@ class WorkflowCosts(unittest.TestCase):
                         if source.is_file():
                             self.assertIn(str(source.relative_to(ROOT)), files, filename)
 
+    def test_chips_primary_collector_wait_contract_and_fallback_cron(self):
+        with self.subTest('wait_until'):
+            self.assertEqual(dispatcher.PRIMARY_COLLECTOR_WAIT_UNTIL, '17:00')
+            self.assertEqual(guard.PRIMARY_COLLECTOR_WAIT_UNTIL, '17:00')
+        with self.subTest('price_boundary'):
+            self.assertEqual(dispatcher.PRICE_REQUIRED_FROM, guard.PRICE_REQUIRED_FROM)
+        with self.subTest('fallback_cron'):
+            workflow = yaml.load((ROOT/'.github/workflows/chips.yml').read_text(), Loader=yaml.BaseLoader)
+            self.assertEqual([item['cron'] for item in workflow['on']['schedule']],
+                             ['0 9 * * *', '20 13 * * *', '20 18 * * *'])
+
+    def test_primary_collector_readiness_parity_between_dispatcher_and_guard(self):
+        cases = [
+            ('complete_post_price', '2026-10-26',
+             dict(dataComplete=True, priceDataComplete=True), True),
+            ('complete_pre_price', '2026-09-08',
+             dict(dataComplete=True, priceDataComplete=False), True),
+            ('price_missing_post_price', '2026-10-26',
+             dict(dataComplete=True, priceDataComplete=False), False),
+            ('first_pass_only', '2026-10-26',
+             dict(dataComplete=False, priceDataComplete=True, firstPassComplete=True,
+                  unprocessedCount=0, retryableCount=3, pendingCount=3,
+                  sourceBlockedCount=0, automaticActionableCount=3), False),
+            ('source_held_post_price', '2026-10-26', HELD, True),
+            ('source_held_pre_price', '2026-09-08', HELD, False),
+            ('source_held_price_missing', '2026-10-26', dict(HELD, priceDataComplete=False), False),
+            ('malformed_bool_unprocessed', '2026-10-26', dict(HELD, unprocessedCount=False), False),
+            ('malformed_bool_retryable', '2026-10-26', dict(HELD, retryableCount=False), False),
+            ('malformed_bool_actionable', '2026-10-26', dict(HELD, automaticActionableCount=False), False),
+            ('malformed_float_unprocessed', '2026-10-26', dict(HELD, unprocessedCount=0.0), False),
+            ('malformed_float_retryable', '2026-10-26', dict(HELD, retryableCount=0.0), False),
+            ('malformed_float_actionable', '2026-10-26', dict(HELD, automaticActionableCount=0.0), False),
+            ('malformed_bool_pending', '2026-10-26', dict(HELD, pendingCount=True, sourceBlockedCount=True), False),
+        ]
+        for label, day, target, expected in cases:
+            with self.subTest(label=label):
+                self.assertIs(dispatcher.chip_primary_collector_ready(target, day), expected)
+                self.assertIs(guard.collector_target_ready(target, day), expected)
+
 
 class RetryCosts(unittest.TestCase):
     def test_stalled_catchup_stops_but_durable_progress_reopens(self):

@@ -114,7 +114,7 @@ class Workflow(unittest.TestCase):
 
     def test_canonical_workflow_keeps_two_group_derivation_and_fixed_schedule(self):
         self.assertEqual(self.job['timeout-minutes'], '350')
-        self.assertEqual([x['cron'] for x in self.workflow['on']['schedule']], ['40 7 * * *', '20 13 * * *', '20 18 * * *'])
+        self.assertEqual([x['cron'] for x in self.workflow['on']['schedule']], ['0 9 * * *', '20 13 * * *', '20 18 * * *'])
         command = self.steps['concentration']['run']
         self.assertIn('backend.chips.concentration_publication', command)
         self.assertNotIn('concentration_v2_runner', command)

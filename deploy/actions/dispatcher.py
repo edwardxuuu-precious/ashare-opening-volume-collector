@@ -37,6 +37,7 @@ ACTIVE_STATUSES = ("in_progress", "queued", "waiting", "pending", "requested")
 # This Lambda ships without the collector package. Keep the rollout boundary
 # aligned with scripts.reconciliation.PRICE_REQUIRED_FROM (contract-tested).
 PRICE_REQUIRED_FROM = "2026-09-21"
+PRIMARY_COLLECTOR_WAIT_UNTIL = "17:00"
 
 
 def iso(value):
@@ -77,8 +78,13 @@ def source_held(target):
     total = target.get('pendingCount')
     blocked = target.get('sourceBlockedCount')
     return (type(total) is int and total > 0 and type(blocked) is int and blocked == total and
-            target.get('unprocessedCount') == 0 and target.get('retryableCount') == 0 and
-            target.get('automaticActionableCount') == 0)
+            all(type(target.get(key)) is int and target[key] == 0
+                for key in ('unprocessedCount', 'retryableCount', 'automaticActionableCount')))
+
+
+def chip_primary_collector_ready(target, day):
+    return (target_complete(target, day) or
+            (day >= PRICE_REQUIRED_FROM and target.get("priceDataComplete") is True and source_held(target)))
 
 
 def first_pass_complete(target):
@@ -292,6 +298,9 @@ def choose_chip_work(status, now):
         return None, "before_overnight_window"
     if target not in dates:
         return None, "non_trading_target"
+    if (slot == "primary" and clock < PRIMARY_COLLECTOR_WAIT_UNTIL
+            and not chip_primary_collector_ready(status_targets(status).get(target, {}), target)):
+        return None, "waiting_for_collector_close"
     return {"as_of": target, "auto_slot": slot, "automatic_origin": "aws-watchdog",
             "max_minutes": "285", "mode": "collect"}, "due"
 
