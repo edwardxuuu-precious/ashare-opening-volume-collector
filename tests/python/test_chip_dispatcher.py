@@ -196,5 +196,74 @@ class ChipApiContractTests(unittest.TestCase):
         self.assertEqual(calls[-1][2], {"ref": "main", "inputs": work})
 
 
+class ChipPrimaryCollectorWaitTests(unittest.TestCase):
+    DAY = "2026-12-29"
+
+    def saved(self, target=None):
+        targets = {} if target is None else {self.DAY: target}
+        return status(calendarDates=["2026-12-28", self.DAY, "2026-12-30"],
+                      calendarValidThrough="2026-12-31", targets=targets)
+
+    def test_primary_defers_before_1700_while_collector_incomplete_or_first_pass_only_without_claim(self):
+        first_pass_only = {
+            "dataComplete": False, "priceDataComplete": True, "firstPassComplete": True,
+            "unprocessedCount": 0, "retryableCount": 3, "pendingCount": 3,
+            "sourceBlockedCount": 0, "automaticActionableCount": 3,
+        }
+        price_missing = {"dataComplete": True, "priceDataComplete": False}
+        for clock, target in (("15:42", None), ("15:53", first_pass_only), ("15:53", price_missing)):
+            with self.subTest(clock=clock, target=target):
+                s3 = MemoryS3(self.saved(target))
+                self.assertEqual(choose_chip_work(self.saved(target), at(clock, self.DAY)),
+                                 (None, "waiting_for_collector_close"))
+                result = dispatch_chips_once({}, s3, "bucket",
+                                             lambda: self.fail("Waiting primary must not mint token"),
+                                             at(clock, self.DAY))
+                self.assertEqual(result, {"dispatched": False, "reason": "waiting_for_collector_close"})
+                self.assertFalse(s3.writes)
+                self.assertNotIn(STATE_KEY, s3.data)
+
+    def test_primary_dispatches_immediately_before_1700_once_collector_complete_or_source_held(self):
+        complete = {"dataComplete": True, "priceDataComplete": True}
+        held = {
+            "dataComplete": False, "priceDataComplete": True, "pendingCount": 1,
+            "sourceBlockedCount": 1, "unprocessedCount": 0, "retryableCount": 0,
+            "automaticActionableCount": 0,
+        }
+        for label, ready_target in (("complete", complete), ("source_held", held)):
+            with self.subTest(label=label):
+                s3, github = MemoryS3(self.saved({"dataComplete": False, "priceDataComplete": True,
+                                                  "retryableCount": 2, "pendingCount": 2})), ChipGitHub()
+                early = dispatch_chips_once({}, s3, "bucket", lambda: github, at("15:53", self.DAY))
+                self.assertEqual(early, {"dispatched": False, "reason": "waiting_for_collector_close"})
+                self.assertFalse(s3.writes)
+                s3.data["collector/refresh-status.json"] = self.saved(ready_target)
+                ready = dispatch_chips_once({}, s3, "bucket", lambda: github, at("15:59", self.DAY))
+                self.assertTrue(ready["dispatched"])
+                self.assertEqual((ready["as_of"], ready["auto_slot"]), (self.DAY, "primary"))
+                self.assertEqual(len(github.chips), 1)
+                self.assertIn("chips:" + self.DAY + ":primary", s3.data[STATE_KEY]["attempts"])
+        # Pre-PRICE_REQUIRED_FROM session requires only dataComplete=True.
+        pre_price = status(targets={"2026-09-08": {"dataComplete": True}})
+        self.assertEqual(choose_chip_work(pre_price, at("15:42", "2026-09-08"))[1], "due")
+        # data/collection-status.json fallback is also honored when refresh-status is absent.
+        s3, github = MemoryS3({}), ChipGitHub()
+        s3.data["data/collection-status.json"] = dict(self.saved(), targetDate=self.DAY,
+                                                      dataComplete=True, priceDataComplete=True)
+        fallback_ready = dispatch_chips_once({}, s3, "bucket", lambda: github, at("15:59", self.DAY))
+        self.assertTrue(fallback_ready["dispatched"])
+        self.assertEqual(fallback_ready["as_of"], self.DAY)
+
+    def test_primary_falls_back_at_1700_even_when_collector_incomplete(self):
+        s3, github = MemoryS3(self.saved({"dataComplete": False, "priceDataComplete": False})), ChipGitHub()
+        before = dispatch_chips_once({}, s3, "bucket", lambda: github, at("16:59", self.DAY))
+        self.assertEqual(before, {"dispatched": False, "reason": "waiting_for_collector_close"})
+        self.assertFalse(s3.writes)
+        fallback = dispatch_chips_once({}, s3, "bucket", lambda: github, at("17:00", self.DAY))
+        self.assertTrue(fallback["dispatched"])
+        self.assertEqual((fallback["as_of"], fallback["auto_slot"]), (self.DAY, "primary"))
+        self.assertEqual(len(github.chips), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -131,6 +131,17 @@ class WorkflowCosts(unittest.TestCase):
                         if source.is_file():
                             self.assertIn(str(source.relative_to(ROOT)), files, filename)
 
+    def test_chips_primary_collector_wait_contract_and_fallback_cron(self):
+        with self.subTest('wait_until'):
+            self.assertEqual(dispatcher.PRIMARY_COLLECTOR_WAIT_UNTIL, '17:00')
+            self.assertEqual(guard.PRIMARY_COLLECTOR_WAIT_UNTIL, '17:00')
+        with self.subTest('price_boundary'):
+            self.assertEqual(dispatcher.PRICE_REQUIRED_FROM, guard.PRICE_REQUIRED_FROM)
+        with self.subTest('fallback_cron'):
+            workflow = yaml.load((ROOT/'.github/workflows/chips.yml').read_text(), Loader=yaml.BaseLoader)
+            self.assertEqual([item['cron'] for item in workflow['on']['schedule']],
+                             ['0 9 * * *', '20 13 * * *', '20 18 * * *'])
+
 
 class RetryCosts(unittest.TestCase):
     def test_stalled_catchup_stops_but_durable_progress_reopens(self):
