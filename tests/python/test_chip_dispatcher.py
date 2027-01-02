@@ -245,16 +245,16 @@ class ChipPrimaryCollectorWaitTests(unittest.TestCase):
                 self.assertEqual((ready["as_of"], ready["auto_slot"]), (self.DAY, "primary"))
                 self.assertEqual(len(github.chips), 1)
                 self.assertIn("chips:" + self.DAY + ":primary", s3.data[STATE_KEY]["attempts"])
-        # Pre-PRICE_REQUIRED_FROM session requires only dataComplete=True.
-        pre_price = status(targets={"2026-09-08": {"dataComplete": True}})
-        self.assertEqual(choose_chip_work(pre_price, at("15:42", "2026-09-08"))[1], "due")
-        # data/collection-status.json fallback is also honored when refresh-status is absent.
-        s3, github = MemoryS3({}), ChipGitHub()
-        s3.data["data/collection-status.json"] = dict(self.saved(), targetDate=self.DAY,
-                                                      dataComplete=True, priceDataComplete=True)
-        fallback_ready = dispatch_chips_once({}, s3, "bucket", lambda: github, at("15:59", self.DAY))
-        self.assertTrue(fallback_ready["dispatched"])
-        self.assertEqual(fallback_ready["as_of"], self.DAY)
+        with self.subTest("pre_price_required_from"):
+            pre_price = status(targets={"2026-09-08": {"dataComplete": True}})
+            self.assertEqual(choose_chip_work(pre_price, at("15:42", "2026-09-08"))[1], "due")
+        with self.subTest("collection_status_fallback"):
+            s3, github = MemoryS3({}), ChipGitHub()
+            s3.data["data/collection-status.json"] = dict(self.saved(), targetDate=self.DAY,
+                                                          dataComplete=True, priceDataComplete=True)
+            fallback_ready = dispatch_chips_once({}, s3, "bucket", lambda: github, at("15:59", self.DAY))
+            self.assertTrue(fallback_ready["dispatched"])
+            self.assertEqual(fallback_ready["as_of"], self.DAY)
 
     def test_primary_falls_back_at_1700_even_when_collector_incomplete(self):
         s3, github = MemoryS3(self.saved({"dataComplete": False, "priceDataComplete": False})), ChipGitHub()

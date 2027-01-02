@@ -78,8 +78,8 @@ def source_held(target):
     total = target.get('pendingCount')
     blocked = target.get('sourceBlockedCount')
     return (type(total) is int and total > 0 and type(blocked) is int and blocked == total and
-            target.get('unprocessedCount') == 0 and target.get('retryableCount') == 0 and
-            target.get('automaticActionableCount') == 0)
+            all(type(target.get(key)) is int and target[key] == 0
+                for key in ('unprocessedCount', 'retryableCount', 'automaticActionableCount')))
 
 
 def chip_primary_collector_ready(target, day):

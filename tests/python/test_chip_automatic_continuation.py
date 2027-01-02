@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from tooling import chip_followup_guard as g
 from backend.chips import runner
+from backend.server import failure_status
 from test_chip_followup_guard import at, Clock, manifest
 from test_chip_followup_late_inputs import MarkerClient, partial, collector, marker
 from test_chip_daily_v1 import Memory, FakeSource, STOCK, DAYS
@@ -331,7 +332,7 @@ class PrimaryCollectorWait(unittest.TestCase):
             for moment in (DAY+'T15:42:00', DAY+'T15:53:00'):
                 with self.subTest(label=label, moment=moment):
                     objects = {g.MANIFEST: manifest('2026-10-23'), g.COLLECTOR_STATUS: col,
-                               'collector/refresh-status.json': ref}
+                               g.REFRESH_STATUS: ref}
                     def forbidden(*_):
                         self.fail('Waiting primary must not claim slot')
                     (gr, g_reads), (ar, a_reads) = self.run_both(objects, moment, claim=forbidden)
@@ -343,8 +344,8 @@ class PrimaryCollectorWait(unittest.TestCase):
                         self.assertFalse(g.concentration_due(result, manifest(DAY),
                                                              lambda k: self.fail('Unexpected probe ' + k)))
                     if label == 'today_incomplete_ignores_stale_refresh':
-                        self.assertNotIn('collector/refresh-status.json', g_reads)
-                        self.assertNotIn('collector/refresh-status.json', a_reads)
+                        self.assertNotIn(g.REFRESH_STATUS, g_reads)
+                        self.assertNotIn(g.REFRESH_STATUS, a_reads)
 
     def test_primary_runs_before_1700_once_collector_ready_via_status_refresh_or_source_held(self):
         scenarios = [
@@ -376,12 +377,12 @@ class PrimaryCollectorWait(unittest.TestCase):
                     self.assertFalse(client.objects)
                     reads.clear()
                     objects[g.COLLECTOR_STATUS] = col
-                    objects['collector/refresh-status.json'] = ref
+                    objects[g.REFRESH_STATUS] = ref
                     ready = (g.run_guard(fetch, Clock(DAY+'T15:59:00'), claim=claim) if mode == 'workflow_run'
                              else g.run_automatic_guard(fetch, 'primary', DAY, clock=Clock(DAY+'T15:59:00'), claim=claim))
                     self.assertEqual(ready['should_run'], 'true')
                     self.assertEqual(set(client.objects), {g.automatic_key(DAY, 'primary')})
-                    self.assertEqual('collector/refresh-status.json' in reads, expects_refresh_read)
+                    self.assertEqual(g.REFRESH_STATUS in reads, expects_refresh_read)
                     repeat = (g.run_guard(fetch, Clock(DAY+'T16:05:00'), claim=claim) if mode == 'workflow_run'
                               else g.run_automatic_guard(fetch, 'primary', DAY, clock=Clock(DAY+'T16:05:00'), claim=claim))
                     self.assertEqual(repeat['reason'], 'AUTOMATIC_SLOT_ALREADY_ATTEMPTED')
@@ -409,7 +410,7 @@ class PrimaryCollectorWait(unittest.TestCase):
                 self.assertEqual(fallback['should_run'], 'true')
                 self.assertEqual(set(client.objects), {g.automatic_key(DAY, 'primary')})
                 self.assertNotIn(g.COLLECTOR_STATUS, reads)
-                self.assertNotIn('collector/refresh-status.json', reads)
+                self.assertNotIn(g.REFRESH_STATUS, reads)
 
     def test_paused_checkpoint_resumes_before_1700_while_fresh_scan_waits_for_collector(self):
         moment = DAY+'T15:50:00'
@@ -430,12 +431,62 @@ class PrimaryCollectorWait(unittest.TestCase):
                     self.assertEqual(result['should_run'], 'true')
                     self.assertEqual(result['reason'], 'PAUSED_CHECKPOINT_CONTINUATION_DUE')
                     self.assertNotIn(g.COLLECTOR_STATUS, reads)
-                    self.assertNotIn('collector/refresh-status.json', reads)
+                    self.assertNotIn(g.REFRESH_STATUS, reads)
+
+    def test_restore_failure_banner_falls_through_to_refresh_status(self):
+        previous = {
+            'id': 'actions-run-1', 'completedStocks': 5, 'totalStocks': 5,
+            'latestDate': '2026-10-23', 'updatedAt': '2026-10-23T16:00:00+08:00',
+            'latestPublishedDate': '2026-10-23', 'fullyPublishedAt': '2026-10-23T16:00:00+08:00',
+        }
+        banner = failure_status._failure_status(previous, DAY + 'T15:35:00+08:00')
+        self.assertNotIn('targetDate', banner)
+        moment = DAY + 'T15:55:00'
+        with self.subTest('refresh_ready'):
+            objects = {
+                g.MANIFEST: manifest('2026-10-23'),
+                g.COLLECTOR_STATUS: banner,
+                g.REFRESH_STATUS: {'targets': {DAY: {'dataComplete': True, 'priceDataComplete': True}}},
+            }
+            (gr, g_reads), (ar, a_reads) = self.run_both(objects, moment, claim=lambda *_: True)
+            for result, reads in ((gr, g_reads), (ar, a_reads)):
+                self.assertEqual(result['should_run'], 'true')
+                self.assertIn(g.REFRESH_STATUS, reads)
+        with self.subTest('refresh_missing_or_incomplete'):
+            for ref in (None, {'targets': {DAY: {'dataComplete': False, 'priceDataComplete': True}}}):
+                objects = {g.MANIFEST: manifest('2026-10-23'), g.COLLECTOR_STATUS: banner, g.REFRESH_STATUS: ref}
+                (gr, g_reads), (ar, a_reads) = self.run_both(
+                    objects, moment, claim=lambda *_: self.fail('Waiting primary must not claim slot'))
+                for result, reads in ((gr, g_reads), (ar, a_reads)):
+                    self.assertEqual(result['reason'], 'WAITING_FOR_COLLECTOR_CLOSE')
+                    self.assertEqual(result['should_run'], 'false')
+                    self.assertIn(g.REFRESH_STATUS, reads)
+
+    def test_primary_clock_rollover_during_status_fetch_falls_through_at_1700(self):
+        for mode in ('workflow_run', 'schedule'):
+            with self.subTest(mode=mode):
+                clock = Clock(DAY + 'T16:59:59')
+                client = MarkerClient()
+                objects = {
+                    g.MANIFEST: manifest('2026-10-23'),
+                    g.COLLECTOR_STATUS: self.FIRST_PASS,
+                }
+                def fetch(key):
+                    if key == g.COLLECTOR_STATUS:
+                        clock.value += timedelta(seconds=2)
+                    return objects.get(key, client.objects.get(key))
+                def claim(key, value):
+                    return g.claim_slot(client, 'INVENTED', key, value)
+                result = (g.run_guard(fetch, clock, claim=claim) if mode == 'workflow_run'
+                          else g.run_automatic_guard(fetch, 'primary', DAY, clock=clock, claim=claim))
+                self.assertEqual(result['should_run'], 'true')
+                self.assertEqual(set(client.objects), {g.automatic_key(DAY, 'primary')})
 
     def test_malformed_collector_or_refresh_status_fails_closed_before_1700(self):
         moment = DAY+'T15:50:00'
         bad_collector = [
             [], {'targetDate': '2026-02-30'}, {'targetDate': None},
+            {'targetDate': None, 'phase': 'restore', 'exitReason': 'restore_failed'},
             {'targetDate': DAY, 'dataComplete': 'true'},
             {'targetDate': '2026-10-23', 'priceDataComplete': 1},
         ]
@@ -446,13 +497,15 @@ class PrimaryCollectorWait(unittest.TestCase):
                     reads.append(key)
                     if key == g.MANIFEST: return manifest('2026-10-23')
                     if key == g.COLLECTOR_STATUS: return bad
-                    if key == 'collector/refresh-status.json': self.fail('Must fail before reading refresh status')
+                    if key == g.REFRESH_STATUS: self.fail('Must fail before reading refresh status')
                     return None
                 for fn in (lambda: g.run_guard(fetch, Clock(moment), claim=lambda *_: self.fail('No claim')),
                            lambda: g.run_automatic_guard(fetch, 'primary', DAY, clock=Clock(moment),
                                                          claim=lambda *_: self.fail('No claim'))):
+                    reads.clear()
                     with self.assertRaises(ValueError):
                         fn()
+                    self.assertEqual(reads, [g.MANIFEST, g.LEASE, g.CHIP_STATUS, g.COLLECTOR_STATUS])
         bad_refresh = [
             [], {'targets': []}, {'targets': None}, {'targets': {DAY: 'bad'}},
             {'targets': {DAY: {'dataComplete': 'true'}}},
@@ -463,7 +516,7 @@ class PrimaryCollectorWait(unittest.TestCase):
             with self.subTest(refresh=bad):
                 objects = {g.MANIFEST: manifest('2026-10-23'),
                            g.COLLECTOR_STATUS: collector(targetDate='2026-10-23'),
-                           'collector/refresh-status.json': bad}
+                           g.REFRESH_STATUS: bad}
                 for fn in (lambda: g.run_guard(objects.get, Clock(moment), claim=lambda *_: self.fail('No claim')),
                            lambda: g.run_automatic_guard(objects.get, 'primary', DAY, clock=Clock(moment),
                                                          claim=lambda *_: self.fail('No claim'))):

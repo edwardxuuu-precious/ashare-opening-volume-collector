@@ -139,6 +139,18 @@ class TrustAndTransport(unittest.TestCase):
             self.assertEqual(g.read_metadata(Client(b),'INVENTED',g.MANIFEST),value)
         for b in (b' '*1000001,gzip.compress(b' '*1000001)):
             with self.assertRaises(ValueError):g.read_metadata(Client(b),'INVENTED',g.MANIFEST)
+        prefix,suffix=b'{"pad":"',b'"}'
+        over_manifest=prefix+(b'a'*(g.MAX_METADATA_BYTES+1-len(prefix)-len(suffix)))+suffix
+        at_refresh_limit=prefix+(b'a'*(g.MAX_REFRESH_STATUS_BYTES-len(prefix)-len(suffix)))+suffix
+        over_refresh_limit=prefix+(b'a'*(g.MAX_REFRESH_STATUS_BYTES+1-len(prefix)-len(suffix)))+suffix
+        for payload in (over_manifest,at_refresh_limit):
+            for encoded in (payload,gzip.compress(payload)):
+                self.assertEqual(len(g.read_metadata(Client(encoded),'INVENTED',g.REFRESH_STATUS)['pad']),
+                                 len(payload)-len(prefix)-len(suffix))
+        for encoded in (over_manifest,gzip.compress(over_manifest)):
+            with self.assertRaises(ValueError):g.read_metadata(Client(encoded),'INVENTED',g.MANIFEST)
+        for encoded in (over_refresh_limit,gzip.compress(over_refresh_limit)):
+            with self.assertRaises(ValueError):g.read_metadata(Client(encoded),'INVENTED',g.REFRESH_STATUS)
     def test_access_denied_is_not_treated_as_missing(self):
         class Missing(Exception):response={'Error':{'Code':'NoSuchKey'}}
         class Denied(Exception):response={'Error':{'Code':'AccessDenied'}}

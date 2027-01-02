@@ -23,6 +23,7 @@ AUTOMATIC_SLOTS = ('primary', 'evening', 'overnight')
 PRICE_REQUIRED_FROM = '2026-09-21'
 PRIMARY_COLLECTOR_WAIT_UNTIL = '17:00'
 MAX_METADATA_BYTES = 1000000
+MAX_REFRESH_STATUS_BYTES = 2 * 1024 * 1024
 
 
 def automatic_key(day, slot):
@@ -205,14 +206,19 @@ def collector_target_ready(target, day):
     return day >= PRICE_REQUIRED_FROM and target.get('priceDataComplete') is True and collector_source_held(target)
 
 
+def _is_restore_failure_banner(status):
+    return (isinstance(status, dict) and 'targetDate' not in status
+        and status.get('phase') == 'restore' and status.get('exitReason') == 'restore_failed')
+
+
 def collector_ready_for_primary(status, day, refresh_status=None):
-    if status is not None:
+    if status is not None and not _is_restore_failure_banner(status):
         if not isinstance(status, dict):
             raise ValueError('INVALID_COLLECTOR_STATUS')
         target_date = _collector_target_date(status.get('targetDate'))
-        _validate_collector_completion(status)
         if target_date == day:
             return collector_target_ready(status, day)
+        _validate_collector_completion(status)
     if refresh_status is not None:
         if not isinstance(refresh_status, dict):
             raise ValueError('INVALID_COLLECTOR_STATUS')
@@ -222,11 +228,21 @@ def collector_ready_for_primary(status, day, refresh_status=None):
                 raise ValueError('INVALID_COLLECTOR_STATUS')
             if day in targets:
                 return collector_target_ready(targets[day], day)
-        _validate_collector_completion(refresh_status)
         if refresh_status.get('targetDate') is not None:
             if _collector_target_date(refresh_status['targetDate']) == day:
                 return collector_target_ready(refresh_status, day)
+        _validate_collector_completion(refresh_status)
     return False
+
+
+def _load_primary_collector_status(fetch, day):
+    collector = fetch(COLLECTOR_STATUS)
+    ready = collector_ready_for_primary(collector, day)
+    refresh = None
+    if not ready and (collector is None or _is_restore_failure_banner(collector)
+                      or collector.get('targetDate') != day):
+        refresh = fetch(REFRESH_STATUS)
+    return collector, refresh
 
 
 def primary_waiting_for_collector(now, day, collector_status=None, refresh_status=None):
@@ -391,11 +407,7 @@ def run_guard(fetch, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep,
         collector = fetch(COLLECTOR_STATUS) if marker is None else None
         now = clock(); result = decide(now, manifest, lease, collector, marker, chip_status=status)
     elif result['reason'] == 'WAITING_FOR_COLLECTOR_CLOSE':
-        collector = fetch(COLLECTOR_STATUS)
-        ready = collector_ready_for_primary(collector, gate['as_of'])
-        refresh = None
-        if not ready and (collector is None or collector.get('targetDate') != gate['as_of']):
-            refresh = fetch(REFRESH_STATUS)
+        collector, refresh = _load_primary_collector_status(fetch, gate['as_of'])
         now = clock()
         result = decide(now, manifest, lease, collector, chip_status=status, refresh_status=refresh)
     if result['as_of'] != gate['as_of']: raise ValueError('DAY_CHANGED_DURING_GUARD')
@@ -431,14 +443,15 @@ def run_guard(fetch, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep,
             'max_minutes': str(minutes if result['action'] == 'RUN' else 0), 'wait_seconds': waited}
 
 def read_metadata(client, bucket, key):
+    limit = MAX_REFRESH_STATUS_BYTES if key == REFRESH_STATUS else MAX_METADATA_BYTES
     try: response = client.get_object(Bucket=bucket, Key=key)
     except Exception as exc:
         if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') in ('NoSuchKey', '404'): return None
         raise
-    with response['Body'] as stream: raw = stream.read(MAX_METADATA_BYTES+1)
-    if len(raw) > MAX_METADATA_BYTES: raise ValueError('METADATA_READ_BOUND')
-    if raw[:2] == b'\x1f\x8b': raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read(MAX_METADATA_BYTES+1)
-    if len(raw) > MAX_METADATA_BYTES: raise ValueError('METADATA_DECODE_BOUND')
+    with response['Body'] as stream: raw = stream.read(limit+1)
+    if len(raw) > limit: raise ValueError('METADATA_READ_BOUND')
+    if raw[:2] == b'\x1f\x8b': raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read(limit+1)
+    if len(raw) > limit: raise ValueError('METADATA_DECODE_BOUND')
     return json.loads(raw)
 
 def claim_repair(client, bucket, key, marker):
@@ -506,11 +519,8 @@ def run_automatic_guard(fetch, slot, target=None, *, clock=lambda: datetime.now(
         return claim_input_repair(result, fetch, started, clock, claim)
     if (slot == 'primary' and not pending and published != gate['as_of']
             and clock().astimezone(CN).strftime('%H:%M') < PRIMARY_COLLECTOR_WAIT_UNTIL):
-        collector = fetch(COLLECTOR_STATUS)
-        ready = collector_ready_for_primary(collector, gate['as_of'])
-        if not ready and (collector is None or collector.get('targetDate') != gate['as_of']):
-            ready = collector_ready_for_primary(collector, gate['as_of'], fetch(REFRESH_STATUS))
-        if not ready:
+        collector, refresh = _load_primary_collector_status(fetch, gate['as_of'])
+        if primary_waiting_for_collector(clock(), gate['as_of'], collector, refresh):
             return {**gate, 'action': 'SKIP', 'reason': 'WAITING_FOR_COLLECTOR_CLOSE',
                 'should_run': 'false', 'max_minutes': '0'}
     key = automatic_key(gate['as_of'], slot)
